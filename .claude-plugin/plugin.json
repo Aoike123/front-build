@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "front-build",
+  "displayName": "Front Build",
+  "version": "1.0.0",
+  "description": "Single-entry commercial-grade frontend UI/UX building, style riveting, isolated fixture capture, cold-start multi-panel blind auditing, and OpenSpec-fused baseline archiving.",
+  "author": {
+    "name": "Aoike123",
+    "url": "https://github.com/Aoike123"
+  },
+  "homepage": "https://github.com/Aoike123/front-build",
+  "repository": "https://github.com/Aoike123/front-build",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "frontbuild",
+    "ui-ux",
+    "blind-audit",
+    "design-system"
+  ],
+  "skills": "./skills/"
+}

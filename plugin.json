@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "front-build",
+  "displayName": "Front Build",
+  "version": "1.0.0",
+  "description": "单入口商业旗舰级前端 UI/UX 打造与多轮冷启动盲审直装包：融合前置风格铆钉（impeccable + ui-ux-pro-max）、OpenSpec 活规格增量流、4 套隔离前端夹具与纯 Python 3 标准库确定性算分/像素 Diff/三段图文报告引擎。零 Sidecar、零常驻规则、零第三方 pip 依赖，全仓仅暴露唯一 1 个 frontbuild Skill。",
+  "author": {
+    "name": "Aoike123",
+    "url": "https://github.com/Aoike123"
+  },
+  "homepage": "https://github.com/Aoike123/front-build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aoike123/front-build"
+  },
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "frontbuild",
+    "ui-ux",
+    "design-system",
+    "blind-audit",
+    "visual-regression",
+    "openspec",
+    "impeccable"
+  ],
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "用 frontbuild 承接当前项目的基准包，启动新一轮极速精修与冷启动双盲评审",
+    "用 frontbuild 为这个前端项目先打风格铆钉，再制作隔离夹具并审出首轮基线图文报告",
+    "用 frontbuild 做一次仅 1 轮的纯视觉与微件冷启动盲审（P1+P2）"
+  ]
+}

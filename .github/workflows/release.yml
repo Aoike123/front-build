@@ -1,0 +1,173 @@
+name: Test & Build Multi-Platform Direct-Install Releases
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v1.0.0) when triggering manually"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify single SKILL.md isolation & run full unittest suite
+        shell: python
+        run: |
+          import pathlib, subprocess, sys
+          root = pathlib.Path(".")
+          skills = list(root.rglob("SKILL.md"))
+          assert len(skills) == 1 and skills[0].as_posix() == "skills/frontbuild/SKILL.md", f"Expected 1 SKILL.md, got {skills}"
+          subprocess.check_call([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"])
+          subprocess.check_call([sys.executable, "skills/frontbuild/engine/cli.py", "--help"])
+          subprocess.check_call([
+              sys.executable,
+              "skills/frontbuild/anchor/ui-ux-pro-max/scripts/search.py",
+              "minimalist dashboard", "--design-system", "-p", "CISmoke",
+          ])
+
+  release:
+    name: Package 3-OS Direct-Install Bundles
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build portable + Windows/macOS/Linux offline direct-install archives
+        shell: python
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          import hashlib, os, pathlib, shutil, tarfile, urllib.request, zipfile
+
+          tag = os.environ["RELEASE_TAG"]
+          root = pathlib.Path(".").resolve()
+          dist = root / "dist"
+          dist.mkdir(exist_ok=True)
+
+          checksums_file = root / "skills/frontbuild/anchor/impeccable/scripts/engine-checksums.txt"
+          engine_ver = (root / "skills/frontbuild/anchor/impeccable/scripts/VERSION").read_text(encoding="utf-8").strip()
+          expected = {}
+          for line in checksums_file.read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              ver, asset, digest = line.split()[:3]
+              if ver == engine_ver:
+                  expected[asset] = digest.lower()
+
+          include_roots = [
+              "plugin.json",
+              ".claude-plugin",
+              ".codex-plugin",
+              "assets",
+              "skills",
+              "README.md",
+          ]
+
+          def iter_bundle_files():
+              for entry in include_roots:
+                  p = root / entry
+                  if p.is_file():
+                      yield p
+                  elif p.is_dir():
+                      for f in sorted(p.rglob("*")):
+                          if not f.is_file():
+                              continue
+                          rel = f.relative_to(root).as_posix()
+                          if "__pycache__" in f.parts or rel.endswith((".pyc", ".pyo")):
+                              continue
+                          if rel.startswith("skills/frontbuild/anchor/impeccable/scripts/bin/"):
+                              continue
+                          yield f
+
+          base_files = list(iter_bundle_files())
+
+          def write_zip(out_path, extra_files=()):
+              with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                  for f in base_files:
+                      zf.write(f, f.relative_to(root).as_posix())
+                  for src, arcname in extra_files:
+                      zf.write(src, arcname)
+
+          def write_targz(out_path, extra_files=()):
+              with tarfile.open(out_path, "w:gz") as tf:
+                  for f in base_files:
+                      rel = f.relative_to(root).as_posix()
+                      info = tf.gettarinfo(str(f), arcname=rel)
+                      if rel.endswith("impeccable/scripts/impeccable"):
+                          info.mode = 0o755
+                      with f.open("rb") as fh:
+                          tf.addfile(info, fh)
+                  for src, arcname in extra_files:
+                      info = tf.gettarinfo(str(src), arcname=arcname)
+                      info.mode = 0o755
+                      with pathlib.Path(src).open("rb") as fh:
+                          tf.addfile(info, fh)
+
+          # 1. Cross-platform portable direct-install zip
+          portable_zip = dist / f"front-build-{tag}-portable.zip"
+          write_zip(portable_zip)
+
+          # 2. Fetch & SHA-256 verify all 5 official engine binaries for 3-OS offline direct-install bundles
+          cache_dir = root / ".tmp-engines"
+          cache_dir.mkdir(exist_ok=True)
+          targets = [
+              ("windows-x64", "impeccable-windows-x64.exe", "windows-x64/impeccable.exe", "zip"),
+              ("darwin-arm64", "impeccable-darwin-arm64", "darwin-arm64/impeccable", "tar.gz"),
+              ("darwin-x64", "impeccable-darwin-x64", "darwin-x64/impeccable", "tar.gz"),
+              ("linux-x64", "impeccable-linux-x64", "linux-x64/impeccable", "tar.gz"),
+              ("linux-arm64", "impeccable-linux-arm64", "linux-arm64/impeccable", "tar.gz"),
+          ]
+          base_url = f"https://github.com/pbakaus/impeccable/releases/download/engine-v{engine_ver}"
+          for plat, asset, bin_rel, fmt in targets:
+              dest = cache_dir / asset
+              url = f"{base_url}/{asset}"
+              print(f"Downloading & verifying {url} ...")
+              urllib.request.urlretrieve(url, dest)
+              actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
+              assert actual == expected[asset], f"SHA-256 mismatch for {asset}: {actual} != {expected[asset]}"
+              arcname = f"skills/frontbuild/anchor/impeccable/scripts/bin/{bin_rel}"
+              if fmt == "zip":
+                  write_zip(dist / f"front-build-{tag}-{plat}.zip", [(dest, arcname)])
+              else:
+                  write_targz(dist / f"front-build-{tag}-{plat}.tar.gz", [(dest, arcname)])
+
+          shutil.rmtree(cache_dir)
+
+          # 3. Emit SHA256SUMS.txt
+          sums = []
+          for artifact in sorted(dist.iterdir()):
+              if artifact.is_file() and artifact.name != "SHA256SUMS.txt":
+                  digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+                  sums.append(f"{digest}  {artifact.name}")
+          (dist / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          print("\n".join(sums))
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Front Build ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: dist/*

@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.log
+.tmp/
+.tmp-engines/
+.frontbuild/
+dist/
+
+# Pre-bundled local offline engine binaries (built into Release zip/tar.gz per OS by CI)
+skills/frontbuild/anchor/impeccable/scripts/bin/

@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Frontbuild Agent Output Schemas",
+  "description": "Strict structured output schemas for all cold-start blind review panels, cross-slice calibration, and parallel fix workers.",
+  "definitions": {
+    "severity": {
+      "type": "string",
+      "enum": ["P0", "P1", "P2"]
+    },
+    "origin_kind": {
+      "type": "string",
+      "enum": ["product", "fixture", "unknown"]
+    },
+    "p2_blind_defect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defect_id", "severity", "screen_ids", "zone", "summary", "visual_evidence", "rule_tag"],
+      "properties": {
+        "defect_id": { "type": "string" },
+        "severity": { "$ref": "#/definitions/severity" },
+        "screen_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "zone": { "type": "string" },
+        "summary": { "type": "string" },
+        "visual_evidence": { "type": "string" },
+        "rule_tag": { "type": "string" }
+      }
+    },
+    "p2_traced_defect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defect_id", "severity", "origin", "screen_ids", "zone", "summary", "file_line", "fix_hint", "rule_tag"],
+      "properties": {
+        "defect_id": { "type": "string" },
+        "severity": { "$ref": "#/definitions/severity" },
+        "origin": { "$ref": "#/definitions/origin_kind" },
+        "screen_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "zone": { "type": "string" },
+        "summary": { "type": "string" },
+        "file_line": { "type": "string" },
+        "fix_hint": { "type": "string" },
+        "rule_tag": { "type": "string" }
+      }
+    },
+    "p1_screen_eval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "screen_id", "d1_restraint", "d2_craft", "d3_parity", "d4_ergonomics", "d5_micro",
+        "zones_inspected", "flaws", "strengths", "cited_rules", "cap_triggered"
+      ],
+      "properties": {
+        "screen_id": { "type": "string" },
+        "d1_restraint": { "type": "number", "minimum": 0, "maximum": 10 },
+        "d2_craft": { "type": "number", "minimum": 0, "maximum": 10 },
+        "d3_parity": { "type": "number", "minimum": 0, "maximum": 10 },
+        "d4_ergonomics": { "type": "number", "minimum": 0, "maximum": 10 },
+        "d5_micro": { "type": "number", "minimum": 0, "maximum": 10 },
+        "zones_inspected": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "flaws": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["severity", "zone", "detail", "rule_tag"],
+            "properties": {
+              "severity": { "$ref": "#/definitions/severity" },
+              "zone": { "type": "string" },
+              "detail": { "type": "string" },
+              "rule_tag": { "type": "string" }
+            }
+          }
+        },
+        "strengths": { "type": "array", "items": { "type": "string" } },
+        "cited_rules": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "cap_triggered": { "type": "boolean" }
+      }
+    },
+    "panel_issue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issue_id", "severity", "origin", "probe_id", "screen_ids", "summary", "file_line", "fix_hint", "rule_tag"],
+      "properties": {
+        "issue_id": { "type": "string" },
+        "severity": { "$ref": "#/definitions/severity" },
+        "origin": { "$ref": "#/definitions/origin_kind" },
+        "probe_id": { "type": "string" },
+        "screen_ids": { "type": "array", "items": { "type": "string" } },
+        "summary": { "type": "string" },
+        "file_line": { "type": "string" },
+        "fix_hint": { "type": "string" },
+        "rule_tag": { "type": "string" }
+      }
+    }
+  },
+  "panels": {
+    "p1_visual_slice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slice_id", "screens", "cross_screen_notes", "rubrics_loaded"],
+      "properties": {
+        "slice_id": { "type": "string" },
+        "screens": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/p1_screen_eval" },
+          "minItems": 1
+        },
+        "cross_screen_notes": { "type": "array", "items": { "type": "string" } },
+        "rubrics_loaded": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    },
+    "p1_calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adjustments", "cross_shell_findings", "parity_summary"],
+      "properties": {
+        "adjustments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["screen_id", "delta", "reason"],
+            "properties": {
+              "screen_id": { "type": "string" },
+              "delta": { "type": "number", "minimum": -1.5, "maximum": 1.5 },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "cross_shell_findings": { "type": "array", "items": { "type": "string" } },
+        "parity_summary": { "type": "string" }
+      }
+    },
+    "p2_blind_phase1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slice_id", "screen_verdicts", "defects", "rubrics_loaded"],
+      "properties": {
+        "slice_id": { "type": "string" },
+        "screen_verdicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["screen_id", "micro_score", "status", "summary"],
+            "properties": {
+              "screen_id": { "type": "string" },
+              "micro_score": { "type": "number", "minimum": 0, "maximum": 10 },
+              "status": { "type": "string", "enum": ["pass", "needs_work", "blocked"] },
+              "summary": { "type": "string" }
+            }
+          }
+        },
+        "defects": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/p2_blind_defect" }
+        },
+        "rubrics_loaded": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    },
+    "p2_trace_phase2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slice_id", "traced_defects"],
+      "properties": {
+        "slice_id": { "type": "string" },
+        "traced_defects": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/p2_traced_defect" }
+        }
+      }
+    },
+    "p3_lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimension_score", "probe_results", "issues", "rubrics_loaded"],
+      "properties": {
+        "dimension_score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "probe_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["probe_id", "status", "score", "mapped_screens", "notes"],
+            "properties": {
+              "probe_id": { "type": "string" },
+              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER"] },
+              "score": { "type": "number", "minimum": 0, "maximum": 10 },
+              "mapped_screens": { "type": "array", "items": { "type": "string" } },
+              "notes": { "type": "string" }
+            }
+          }
+        },
+        "issues": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/panel_issue" }
+        },
+        "rubrics_loaded": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    },
+    "p4_motion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimension_score", "probe_results", "reduced_motion_pass", "filmstrips_inspected", "issues", "rubrics_loaded"],
+      "properties": {
+        "dimension_score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "probe_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["probe_id", "status", "score", "mapped_screens", "notes"],
+            "properties": {
+              "probe_id": { "type": "string" },
+              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER"] },
+              "score": { "type": "number", "minimum": 0, "maximum": 10 },
+              "mapped_screens": { "type": "array", "items": { "type": "string" } },
+              "notes": { "type": "string" }
+            }
+          }
+        },
+        "reduced_motion_pass": { "type": "boolean" },
+        "filmstrips_inspected": { "type": "array", "items": { "type": "string" } },
+        "issues": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/panel_issue" }
+        },
+        "rubrics_loaded": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    },
+    "p5_usability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimension_score", "nielsen_score_40", "cognitive_load_flags", "flow_results", "issues", "rubrics_loaded"],
+      "properties": {
+        "dimension_score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "nielsen_score_40": { "type": "number", "minimum": 0, "maximum": 40 },
+        "cognitive_load_flags": { "type": "integer", "minimum": 0 },
+        "flow_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["flow_id", "status", "score", "mapped_screens", "notes"],
+            "properties": {
+              "flow_id": { "type": "string" },
+              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER"] },
+              "score": { "type": "number", "minimum": 0, "maximum": 10 },
+              "mapped_screens": { "type": "array", "items": { "type": "string" } },
+              "notes": { "type": "string" }
+            }
+          }
+        },
+        "issues": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/panel_issue" }
+        },
+        "rubrics_loaded": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    },
+    "fix_worker_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker_id", "status", "files_changed", "defects_addressed", "spec_items_addressed", "notes"],
+      "properties": {
+        "worker_id": { "type": "string" },
+        "status": { "type": "string", "enum": ["done", "partial", "blocked"] },
+        "files_changed": { "type": "array", "items": { "type": "string" } },
+        "defects_addressed": { "type": "array", "items": { "type": "string" } },
+        "spec_items_addressed": { "type": "array", "items": { "type": "string" } },
+        "notes": { "type": "string" }
+      }
+    }
+  }
+}
