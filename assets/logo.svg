@@ -1,9 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <rect width="128" height="128" rx="28" fill="#0B0C0E"/>
-  <rect x="8" y="8" width="112" height="112" rx="20" stroke="#262A32" stroke-width="2"/>
-  <path d="M28 42H100M28 86H100M42 28V100M86 28V100" stroke="#1E222A" stroke-width="1.5"/>
-  <rect x="34" y="34" width="60" height="60" rx="12" stroke="#E59A38" stroke-width="3"/>
-  <circle cx="64" cy="64" r="14" stroke="#ECEEEB" stroke-width="3"/>
-  <circle cx="64" cy="64" r="4" fill="#E0483E"/>
-  <path d="M34 50V34H50M78 34H94V50M94 78V94H78M50 94H34V78" stroke="#38A39D" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>Front Build</title>
+  <defs>
+    <linearGradient id="fb-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c212b"/>
+      <stop offset="100%" stop-color="#101319"/>
+    </linearGradient>
+    <radialGradient id="fb-glow-amber" cx="0.28" cy="0.26" r="0.60">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.20"/>
+      <stop offset="55%" stop-color="#f59e0b" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#101319" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="fb-glow-cyan" cx="0.76" cy="0.72" r="0.54">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#101319" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fb-top" x1="13" y1="13" x2="51" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="fb-amber" x1="13" y1="29" x2="29" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="52%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="fb-stage" x1="31.5" y1="28.5" x2="51" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#273142"/>
+      <stop offset="100%" stop-color="#171d27"/>
+    </linearGradient>
+    <linearGradient id="fb-spark" x1="34" y1="31" x2="50" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="48%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Unified Aoike123 squircle chassis -->
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#fb-bg)" stroke="#303846" stroke-width="1.25"/>
+  <rect x="1.6" y="1.6" width="60.8" height="60.8" rx="14.4" fill="url(#fb-glow-amber)"/>
+  <rect x="1.6" y="1.6" width="60.8" height="60.8" rx="14.4" fill="url(#fb-glow-cyan)"/>
+
+  <!-- Top architectural UI bar (bold pearl-silver) -->
+  <rect x="13" y="13" width="38" height="11.5" rx="4.2" fill="url(#fb-top)"/>
+  <circle cx="19" cy="18.75" r="1.75" fill="#181d26" fill-opacity="0.55"/>
+  <circle cx="24.5" cy="18.75" r="1.75" fill="#181d26" fill-opacity="0.30"/>
+
+  <!-- Left tungsten-amber vertical rail (anchor craft spine, forms clean F with top bar) -->
+  <rect x="13" y="28.5" width="14.5" height="22.5" rx="4.2" fill="url(#fb-amber)"/>
+  <path d="M16.8 32.0 H23.7" stroke="#fffbeb" stroke-opacity="0.32" stroke-width="1.25" stroke-linecap="round"/>
+
+  <!-- Right-bottom darkroom optical preview tile + bold precision craft sparkle -->
+  <rect x="31.5" y="28.5" width="19.5" height="22.5" rx="4.2" fill="url(#fb-stage)" stroke="#475569" stroke-opacity="0.72" stroke-width="1.15"/>
+  <path d="M41.25 31.4 C42.2 35.8 44.6 38.2 49.0 39.75 C44.6 41.3 42.2 43.7 41.25 48.1 C40.3 43.7 37.9 41.3 33.5 39.75 C37.9 38.2 40.3 35.8 41.25 31.4 Z" fill="url(#fb-spark)"/>
 </svg>
