@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "front-build",
   "displayName": "Front Build",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "单入口商业旗舰级前端 UI/UX 打造与多轮冷启动盲审直装包：融合前置风格铆钉（impeccable + ui-ux-pro-max）、OpenSpec 活规格增量流、4 套隔离前端夹具与纯 Python 3 标准库确定性算分/像素 Diff/三段图文报告引擎。零 Sidecar、零常驻规则、零第三方 pip 依赖，全仓仅暴露唯一 1 个 frontbuild Skill。",
   "author": {
     "name": "Aoike123",
