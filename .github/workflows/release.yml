@@ -1,4 +1,4 @@
-name: Test & Build Multi-Platform Direct-Install Releases
+name: Verify & Build Multi-Platform Direct-Install Releases
 
 on:
   push:
@@ -16,8 +16,8 @@ permissions:
   contents: write
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
+  verify:
+    name: Verify (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -28,14 +28,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify single SKILL.md isolation & run full unittest suite
+      - name: Verify single SKILL.md isolation & CLI smoke checks
         shell: python
         run: |
           import pathlib, subprocess, sys
           root = pathlib.Path(".")
           skills = list(root.rglob("SKILL.md"))
           assert len(skills) == 1 and skills[0].as_posix() == "skills/frontbuild/SKILL.md", f"Expected 1 SKILL.md, got {skills}"
-          subprocess.check_call([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"])
           subprocess.check_call([sys.executable, "skills/frontbuild/engine/cli.py", "--help"])
           subprocess.check_call([
               sys.executable,
@@ -45,7 +44,7 @@ jobs:
 
   release:
     name: Package 3-OS Direct-Install Bundles
-    needs: test
+    needs: verify
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     steps:

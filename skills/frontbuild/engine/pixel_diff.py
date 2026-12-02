@@ -118,19 +118,6 @@ def decode_png(path):
     return {"width": width, "height": height, "color_type": color, "bit_depth": depth, "rgb": bytes(rgb)}
 
 
-def _chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
-
-
-def write_test_png(path, width, height, rgb_bytes):
-    if min(width, height) < 1 or len(rgb_bytes) != width * height * 3:
-        raise ValueError("RGB buffer does not match dimensions")
-    pitch = width * 3
-    raw = b"".join(b"\0" + rgb_bytes[i:i + pitch] for i in range(0, len(rgb_bytes), pitch))
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    Path(path).write_bytes(SIGNATURE + _chunk(b"IHDR", header) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b""))
-
-
 def check_png_sanity(paths, blank_variance_threshold=2.0):
     missing, corrupt, blank = [], [], []
     hashes = defaultdict(list)

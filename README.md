@@ -53,12 +53,9 @@ agy plugin install https://github.com/Aoike123/front-build
 
 ---
 
-## 引擎 CLI 与本地自检（纯 Python 3.8+ 标准库，零 `pip` 依赖）
+## 引擎 CLI（纯 Python 3.8+ 标准库，零 `pip` 依赖）
 
 ```bash
-# 运行全套单元测试（管道隔离 / 锚点脱敏 / 纯 stdlib PNG Diff / 确定性算分 / 归档与报告）
-python -m unittest discover -s tests -v
-
 # 查看引擎 CLI 子命令
 python skills/frontbuild/engine/cli.py --help
 
