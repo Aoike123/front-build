@@ -19,8 +19,12 @@ This role ALWAYS executes in two physically separated pipeline beats:
 - Return JSON matching `p2_blind_phase1` via `finish`.
 
 ### Beat 2 — Source Root-Cause Trace (`p2_trace_phase2`)
-- Receive the frozen Beat 1 `defects` JSON (DO NOT drop or soften any Beat 1 defect!).
+- Receive the frozen Beat 1 `defects` JSON (DO NOT drop or alter any frozen Beat 1 defect fields: `defect_id`, `severity`, `screen_ids`, `zone`, `summary`, `rule_tag`).
 - Read the project's frontend/fixture source strictly to:
-  1. Classify `origin`: `"product"` (real UI/CSS/component defect) vs `"fixture"` (capture script failed to click/mock data missing) vs `"unknown"`.
-  2. Attach exact `file_line` (e.g. `src/components/ButtonGroup.tsx:42-50`) and an actionable 1-sentence `fix_hint` at the narrowest correct level (shared token vs component vs local style).
+  1. Classify `origin`:
+     - `"product"`: real UI/CSS/component defect.
+     - `"fixture"`: capture script failed to trigger state, mock data missing, or harness issue.
+     - `"false_positive"`: **ONLY** when concrete source code at `file_line` proves Beat 1 misread a single static frame (e.g., an intentionally responsive-collapsed/stacked panel below the fold, valid empty/loading state, or non-defective layout). NEVER use `"false_positive"` to soften or excuse real visual bugs.
+     - `"unknown"`: root cause could not be determined.
+  2. Attach exact `file_line` (e.g. `src/components/ButtonGroup.tsx:42-50`) and an actionable 1-sentence `fix_hint` at the narrowest correct level (shared token vs component vs local style) — or, when `origin` is `"false_positive"`, cite the proving `file_line` and state the code-backed dismissal rationale in `fix_hint`.
 - Return JSON matching `p2_trace_phase2` via `finish`.

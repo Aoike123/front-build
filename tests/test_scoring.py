@@ -72,6 +72,11 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual((unknown["product_p0"], unknown["unknown_p0"]), (0, 1))
         self.assertEqual(unknown["global_average"], 10)
         self.assertFalse(unknown["stop_gate_passed"])
+        fp = self.card([self.issue("P0", "false_positive")])
+        self.assertEqual((fp["product_p0"], fp["fixture_p0"], fp["unknown_p0"], fp["false_positive_count"]), (0, 0, 0, 1))
+        self.assertEqual(fp["global_average"], 10)
+        self.assertTrue(fp["stop_gate_passed"])
+        self.assertEqual(compute_pruning_plan(fp, [])["pruned_panels"], ["P2"])
 
     def test_visual_calibration_and_severity(self):
         flaw = dict(detail="Unreadable", severity="P0", zone="rail", rule_tag="craft-floor")

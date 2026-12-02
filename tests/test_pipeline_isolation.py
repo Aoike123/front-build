@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,8 +10,8 @@ from skills.frontbuild.engine.pixel_diff import write_test_png
 from skills.frontbuild.engine.report_gen import collect_rubric_inventory
 from skills.frontbuild.engine.scoring import DIMENSIONS
 from skills.frontbuild.engine.spec_baseline import init_project_profile
-from skills.frontbuild.workflows import run_commands, run_tasks
-from skills.frontbuild.workflows.audit_round import build_p1_prompt, build_p2_phase1_prompt, main as audit_round
+from skills.frontbuild.workflows import inline_schema, resolve_panel_schema, run_commands, run_tasks
+from skills.frontbuild.workflows.audit_round import _frozen, build_p1_prompt, build_p2_phase1_prompt, main as audit_round
 from skills.frontbuild.workflows.fix_wave import main as fix_wave, validate_disjoint_waves
 from skills.frontbuild.workflows.spot_verify import main as spot_verify
 
@@ -54,6 +55,20 @@ class IsolationTests(unittest.TestCase):
             for forbidden in ("Left Rail", "Right Rail", "DaVinci", "Frame.io", "video-workbench", "wide gray brick"):
                 self.assertNotIn(forbidden, text, f"{name} leaked hardcoded workbench term: {forbidden}")
 
+    def test_panel_schemas_inline_all_refs(self):
+        schemas = read_json(SKILL / "roles/schemas.json")
+        for panel in schemas["panels"]:
+            resolved = resolve_panel_schema(schemas, panel)
+            self.assertNotIn("definitions", resolved)
+            self.assertNotIn("$ref", json.dumps(resolved))
+        p2_origin = resolve_panel_schema(schemas, "p2_trace_phase2")["properties"]["traced_defects"]["items"]["properties"]["origin"]["enum"]
+        p3_origin = resolve_panel_schema(schemas, "p3_lifecycle")["properties"]["issues"]["items"]["properties"]["origin"]["enum"]
+        self.assertIn("false_positive", p2_origin)
+        self.assertNotIn("false_positive", p3_origin)
+        cycle = {"definitions": {"a": {"$ref": "#/definitions/b"}, "b": {"$ref": "#/definitions/a"}}}
+        with self.assertRaisesRegex(ValueError, "Circular"):
+            inline_schema({"$ref": "#/definitions/a"}, cycle)
+
     def test_disjoint_workers(self):
         shared = {"worker_id": "A", "owned_files": ["tokens.css"]}
         worker = {"worker_id": "B", "owned_files": ["src/one.ts"]}
@@ -94,7 +109,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def agent(prompt, schema, role, type_name):
             seen.append(role)
             self.assertEqual(type_name, "research")
-            self.assertIn("definitions", schema)
+            self.assertNotIn("definitions", schema)
+            self.assertNotIn("$ref", json.dumps(schema))
             if role.startswith("P2-blind"):
                 return {"slice_id": "S1", "screen_verdicts": [dict(screen_id="screen-1", micro_score=9.7,
                         status="pass", summary="Clear")], "defects": [], "rubrics_loaded": ["break-ui", "web-design-guidelines"]}
@@ -116,6 +132,50 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root / "art/frontbuild-r1.md").exists())
         card = read_json(Path(self.config["change_dir"]) / "rounds/r1/scorecard.json")
         self.assertEqual(card["global_average"], 9.7)
+
+    async def test_p2_false_positive_exit_and_p1_isolation(self):
+        defect = {
+            "defect_id": "D1", "severity": "P0", "screen_ids": ["dark"], "zone": "secondary",
+            "summary": "Collapsed side controls missing on compact viewport",
+            "visual_evidence": "Only main stage visible", "rule_tag": "break-ui",
+        }
+        check = _frozen({"slice_id": "S1", "defects": [defect]})
+        for bad_cite, bad_hint in (("", "reason"), ("unknown", "reason"), ("src/layout.css:40", "")):
+            with self.assertRaisesRegex(ValueError, "false_positive"):
+                check({"slice_id": "S1", "traced_defects": [dict(
+                    {k: defect[k] for k in ("defect_id", "severity", "screen_ids", "zone", "summary", "rule_tag")},
+                    origin="false_positive", file_line=bad_cite, fix_hint=bad_hint,
+                )]})
+        p1_prompts = []
+        async def agent(prompt, schema, role, type_name):
+            self.assertNotIn("$ref", json.dumps(schema))
+            if role.startswith("P2-blind"):
+                return {"slice_id": "S1", "screen_verdicts": [dict(screen_id="screen-1", micro_score=9.6,
+                        status="pass", summary="Checked")], "defects": [dict(defect, screen_ids=["screen-1"])],
+                        "rubrics_loaded": ["break-ui", "web-design-guidelines"]}
+            if role.startswith("P2-trace"):
+                return {"slice_id": "S1", "traced_defects": [dict(
+                    {k: defect[k] for k in ("defect_id", "severity", "screen_ids", "zone", "summary", "rule_tag")},
+                    origin="false_positive", file_line="src/layout.css:40-52",
+                    fix_hint="Responsive grid stacks secondary controls below fold on narrow viewports.",
+                )]}
+            p1_prompts.append(prompt)
+            return {"slice_id": "S1", "screens": [dict(dict.fromkeys(DIMENSIONS, 9.7), screen_id="screen-1",
+                    flaws=[], cited_rules=["craft-floor"], zones_inspected={"main": "clear"},
+                    strengths=["spacing"], cap_triggered=False)],
+                    "rubrics_loaded": ["craft-floor", "polish", "interface-review"], "cross_screen_notes": []}
+        anchor = self.root / "anchor.md"
+        anchor.write_text("Quiet matte surfaces.\n" * 10)
+        self.config.update(manifest_path=self.manifest(), style_anchor_path=str(anchor))
+        card = await audit_round(self.config, {"agent": agent, "parallel": parallel,
+                                               "phase": lambda _: None, "call_tool": self.command})
+        self.assertEqual(len(p1_prompts), 1)
+        self.assertNotIn("Collapsed side controls", p1_prompts[0])
+        self.assertEqual((card["product_p0"], card["fixture_p0"], card["unknown_p0"], card["false_positive_count"]), (0, 0, 0, 1))
+        self.assertTrue(card["stop_gate_passed"])
+        report = (self.root / "art/frontbuild-r1.md").read_text(encoding="utf-8")
+        self.assertIn("Dismissed False Positives", report)
+        self.assertIn("src/layout.css:40-52", report)
 
     async def test_retry_and_completed_sibling_checkpoint(self):
         calls = []

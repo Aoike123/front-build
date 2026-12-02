@@ -156,6 +156,16 @@ def generate_round_report(scorecard, manifest, contract, skill_root, artifact_di
                     items.append(("[%s]" % label, ", ".join(i["screen_ids"]), i["summary"],
                                   i.get("file_line") or "待追踪", i.get("fix_hint") or "复核该区域"))
         sections.extend(["### " + severity, _table(["归属", "屏幕", "问题", "file:line", "行动"], items) if items else "无"])
+    dismissed = scorecard.get("false_positive_issues") or []
+    if dismissed:
+        sections.extend([
+            "### Dismissed False Positives（已核实误判 · 不计入扣分与停线）",
+            _table(
+                ["原级别", "屏幕", "原误判描述", "源码依据 (file:line)", "撤回说明"],
+                [(i["severity"], ", ".join(i["screen_ids"]), i["summary"],
+                  i.get("file_line") or "—", i.get("fix_hint") or "—") for i in dismissed],
+            ),
+        ])
     sections.append(_table(["Smart pruning / 像素差异", "结果"], list((pruning_plan or {}).items()) +
                            [(k, v) for k, v in diff.items() if k != "screens"]))
     if scorecard["plateau_triggered"]:

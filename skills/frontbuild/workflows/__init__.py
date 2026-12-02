@@ -49,6 +49,33 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def inline_schema(node, root, seen=()):
+    """Recursively expand local JSON Pointer $ref nodes for hosts without $ref support."""
+    if isinstance(node, list):
+        return [inline_schema(item, root, seen) for item in node]
+    if not isinstance(node, dict):
+        return node
+    if "$ref" in node:
+        ref = node["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            raise ValueError("Unsupported $ref: " + str(ref))
+        if ref in seen:
+            raise ValueError("Circular $ref: " + ref)
+        target = root
+        for part in ref[2:].split("/"):
+            target = target[part.replace("~1", "/").replace("~0", "~")]
+        expanded = inline_schema(target, root, seen + (ref,))
+        extras = {k: inline_schema(v, root, seen) for k, v in node.items() if k != "$ref"}
+        if extras and isinstance(expanded, dict):
+            return dict(expanded, **extras)
+        return expanded
+    return {k: inline_schema(v, root, seen) for k, v in node.items() if k not in ("definitions", "$defs")}
+
+
+def resolve_panel_schema(schemas, panel_name):
+    return inline_schema(schemas["panels"][panel_name], schemas)
+
+
 def round_dir(config):
     number = int(config["round_index"])
     if number < 1:
@@ -63,7 +90,7 @@ async def run_tasks(runtime, raw, tasks):
     async def attempt(task):
         name = task["name"]
         try:
-            schema = dict(schemas["panels"][task["schema"]], definitions=schemas["definitions"])
+            schema = resolve_panel_schema(schemas, task["schema"])
             def check_result(value):
                 validate(value, schema)
                 if task.get("check"):

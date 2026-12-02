@@ -139,6 +139,7 @@ def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None
     fixture = [i for i in issues if i["origin"] == "fixture"]
     product = [i for i in issues if i["origin"] == "product"]
     unattributed = [i for i in issues if i["origin"] == "unknown"]
+    false_positives = [i for i in issues if i["origin"] == "false_positive"]
     product_p0 = sum(i["severity"] == "P0" for i in product)
     fixture_p0 = sum(i["severity"] == "P0" for i in fixture)
     unknown_p0 = sum(i["severity"] == "P0" for i in unattributed)
@@ -191,7 +192,9 @@ def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None
             "median": round(median(values), 4), "pass_count": passes, "per_shell": grouped("shell"),
             "per_theme": themes, "parity_delta": parity, "parity_warning": parity is not None and abs(parity) > .30,
             "product_issues": product, "fixture_issues": fixture, "product_p0": product_p0, "fixture_p0": fixture_p0,
-            "unattributed_issues": unattributed, "unknown_p0": unknown_p0, "stop_gate": gate,
+            "unattributed_issues": unattributed, "unknown_p0": unknown_p0,
+            "false_positive_issues": false_positives, "false_positive_count": len(false_positives),
+            "stop_gate": gate,
             "stop_gate_passed": bool(met and not (product_p0 or fixture_p0 or unknown_p0)),
             "plateau_triggered": plateau, "delta": round(avg - prev_scorecard["global_average"], 4) if prev_scorecard else None}
 

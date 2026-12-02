@@ -5,6 +5,7 @@ skill_root (absolute skill directory) when the host omits __file__ and its
 working directory does not contain skills/frontbuild/.
 """
 
+from collections import Counter
 import hashlib
 import shutil
 import sys
@@ -75,13 +76,24 @@ def _coverage(batch, field):
     return check
 
 
+FROZEN_FIELDS = ("defect_id", "severity", "screen_ids", "zone", "summary", "rule_tag")
+
+
+def _defect_key(item):
+    return encoded([item[k] for k in FROZEN_FIELDS])
+
+
 def _frozen(phase1):
     def check(result):
-        fields = ("defect_id", "severity", "screen_ids", "zone", "summary", "rule_tag")
         def facts(items):
-            return sorted(encoded([r[k] for k in fields]) for r in items)
+            return sorted(_defect_key(r) for r in items)
         if result["slice_id"] != phase1["slice_id"] or facts(result["traced_defects"]) != facts(phase1["defects"]):
             raise ValueError("Source tracing changed a frozen defect")
+        for defect in result["traced_defects"]:
+            if defect["origin"] == "false_positive":
+                cite = defect["file_line"].strip()
+                if not cite or cite.lower() in ("unknown", "none", "n/a", "-") or not defect["fix_hint"].strip():
+                    raise ValueError("false_positive requires source file_line evidence and rationale in fix_hint")
     return check
 
 
@@ -184,13 +196,24 @@ async def main(config, runtime=None):
                 if key in value:
                     value[key] = [aliases[s] for s in value[key]]
             return value
-        facts = sanitize_facts_for_blind_p1([anonymize(d) for r in phase1 for d in r["defects"]],
+        runtime["phase"]("Beat 2 · visual review and source tracing")
+        trace_tasks = [{"name": "P2-trace-" + phase["slice_id"], "schema": "p2_trace_phase2",
+                        "prompt": _instructions("P2") + "\nTrace these frozen defects in " + str(root) + "\n" + encoded(phase),
+                        "check": _frozen(phase)} for phase in phase1]
+        traced = await run_tasks(runtime, raw, trace_tasks) if trace_tasks else []
+        dismissed = Counter((r["slice_id"], _defect_key(d)) for r in traced for d in r["traced_defects"]
+                            if d["origin"] == "false_positive")
+        kept_defects = []
+        for r in phase1:
+            for d in r["defects"]:
+                key = (r["slice_id"], _defect_key(d))
+                if dismissed[key] > 0:
+                    dismissed[key] -= 1
+                else:
+                    kept_defects.append(anonymize(d))
+        facts = sanitize_facts_for_blind_p1(kept_defects,
                     [anonymize(v) for r in probes.values() for k in ("probe_results", "flow_results", "issues") for v in r.get(k, [])])
-        second = []
-        for phase in phase1:
-            second.append({"name": "P2-trace-" + phase["slice_id"], "schema": "p2_trace_phase2",
-                           "prompt": _instructions("P2") + "\nTrace these frozen defects in " + str(root) + "\n" + encoded(phase),
-                           "check": _frozen(phase)})
+        visual_tasks = []
         if "P1" in panels:
             for batch in slices:
                 sid = batch["slice_id"]
@@ -200,12 +223,10 @@ async def main(config, runtime=None):
                     matched = [s for s in ids if s in batch["screen_ids"]]
                     if matched or not ids:
                         scoped.append(dict({k: v for k, v in fact.items() if k not in ("mapped_screens", "screen_ids")}, screen_ids=matched))
-                second.append({"name": "P1-" + sid, "schema": "p1_visual_slice",
-                               "prompt": build_p1_prompt(batch, anchor, scoped, folders[sid]), "evidence_key": keys[sid],
-                               "neutral_dir": temp, "check": _coverage(batch, "screens")})
-        runtime["phase"]("Beat 2 · visual review and source tracing")
-        results = await run_tasks(runtime, raw, second)
-        blind_visual = results[count:]
+                visual_tasks.append({"name": "P1-" + sid, "schema": "p1_visual_slice",
+                                     "prompt": build_p1_prompt(batch, anchor, scoped, folders[sid]), "evidence_key": keys[sid],
+                                     "neutral_dir": temp, "check": _coverage(batch, "screens")})
+        blind_visual = await run_tasks(runtime, raw, visual_tasks) if visual_tasks else []
     calibration = None
     if config.get("calibrate") and len(blind_visual) > 1:
         def check_adjustments(result):
@@ -223,7 +244,7 @@ async def main(config, runtime=None):
         path = directory.parent / ("r%d" % i) / "scorecard.json"
         if path.exists():
             history.append(dict(read_json(path), round_index=i))
-    card = compute_round_score(manifest, panels, visual, phase1 + results[:count],
+    card = compute_round_score(manifest, panels, visual, phase1 + traced,
                                probes.get("P3"), probes.get("P4"), probes.get("P5"), calibration,
                                history[-1] if history else None, [v["global_average"] for v in history], contract.get("stop_gate"))
     plan = compute_pruning_plan(card, config.get("changed_files", []), diff, profile.get("shared_globs"),

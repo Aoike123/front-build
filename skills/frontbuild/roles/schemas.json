@@ -11,6 +11,10 @@
       "type": "string",
       "enum": ["product", "fixture", "unknown"]
     },
+    "p2_origin_kind": {
+      "type": "string",
+      "enum": ["product", "fixture", "unknown", "false_positive"]
+    },
     "p2_blind_defect": {
       "type": "object",
       "additionalProperties": false,
@@ -32,7 +36,7 @@
       "properties": {
         "defect_id": { "type": "string" },
         "severity": { "$ref": "#/definitions/severity" },
-        "origin": { "$ref": "#/definitions/origin_kind" },
+        "origin": { "$ref": "#/definitions/p2_origin_kind" },
         "screen_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
         "zone": { "type": "string" },
         "summary": { "type": "string" },
