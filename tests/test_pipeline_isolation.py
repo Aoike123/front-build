@@ -48,6 +48,12 @@ class IsolationTests(unittest.TestCase):
             for secret in ("target_score", "9.50", "Round", "file_line", "src/", "secret", "Card.tsx"):
                 self.assertNotIn(secret, prompt)
 
+    def test_role_prompts_are_topology_and_project_agnostic(self):
+        for name in ("p1_visual.md", "p2_micro.md", "p5_usability.md", "fix_worker.md"):
+            text = (SKILL / "roles" / name).read_text(encoding="utf-8")
+            for forbidden in ("Left Rail", "Right Rail", "DaVinci", "Frame.io", "video-workbench", "wide gray brick"):
+                self.assertNotIn(forbidden, text, f"{name} leaked hardcoded workbench term: {forbidden}")
+
     def test_disjoint_workers(self):
         shared = {"worker_id": "A", "owned_files": ["tokens.css"]}
         worker = {"worker_id": "B", "owned_files": ["src/one.ts"]}

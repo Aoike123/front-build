@@ -23,7 +23,7 @@ description: >-
 
 1. **自动快扫目标仓库**：识别框架/包管理器/构建命令、是否存在 `.frontbuild/baseline/`、`DESIGN.md`、`PRODUCT.md`、`style_anchor.md` 或既有 Playwright 夹具。
 2. **保护既有工作区**：运行 `python "<SKILL_DIR>/engine/cli.py" init-profile ...` 自动落盘 `project_profile.json` 并抓取**开局 `git status --porcelain` 脏文件快照**（全程禁碰会话前无关改动）。
-   - 若承接历史资产（如 R10 旧 brain 目录），直接执行 `python "<SKILL_DIR>/engine/cli.py" import-legacy ...` 一键迁移入 `.frontbuild/baseline/`。
+   - 若承接既有历史资产（如旧版评审基线与截图目录），直接执行 `python "<SKILL_DIR>/engine/cli.py" import-legacy ...` 一键迁移入 `.frontbuild/baseline/`。
 3. **简洁对齐 3 组问题**（已知项直接跳过，绝不拷问目录白名单）：
    - **基准与范围**：衔接已有基准 / 导入历史资产 / 全新建锚？覆盖端、页面、主题（暗/亮/双）、多画幅视口、本次新增诉求与不可破坏红线？
    - **盲审席位（选几做几，绝不默认全拉满）**：默认推荐「经典双盲 `P1 视觉美学 + P2 微件找茬`」，按需叠加 `P3 交互生命周期与无障碍`、`P4 三层动效与减动效`、`P5 真实任务可用性`。
@@ -37,7 +37,7 @@ description: >-
 在进入夹具与盲审前，按 [style_riveting_playbook.md](./anchor/style_riveting_playbook.md) 执行三档分流，为评审钉死唯一美学宪法 `baseline/style_anchor.md`：
 - **A 档（续跑 / 已有 `style_anchor.md`）**：3 秒跑 `python "<SKILL_DIR>/engine/cli.py" anchor-lint "<path>"`，0 Error 直接放行。
 - **B 档（存量代码 / `DESIGN.md` 精修）**：剥离源码与类名提炼 30–60 行纯美学 `style_anchor.md`，`anchor-lint` 校验通过并经用户确认冻结。
-- **C 档（全新建站 / 彻底重塑世界观）**：走完整 R10 风格铆钉组合拳：
+- **C 档（全新建站 / 彻底重塑世界观）**：走完整 5 步风格铆钉流程：
   1. 明确 `PRODUCT.md` 与界面模式（`operate` / `persuade` / `read` / `experience`）；
   2. 调 `python "<SKILL_DIR>/anchor/ui-ux-pro-max/scripts/search.py" "<query>" --design-system` 拉取行业配色/字体/反模式底座；
   3. 调 `anchor/impeccable/scripts/impeccable(.cmd) concept-seed --scope direction --mode <mode>` 抽牌 + 吸收淘汰挑战者纪律；
@@ -61,7 +61,7 @@ description: >-
 
 ---
 
-## 阶段 3：R10 极速精修 × 两拍冷启动盲审循环
+## 阶段 3：极速精修 × 两拍冷启动盲审循环
 
 - **第 1 轮自动分流**：用户给了明确路线图 → 先改一轮再盲审；未给路线图 → 先采录盲审出基线报告，再按迭代路径开改。
 - **两拍零冲突并发改码**：通过 `run_workflow` 运行 [fix_wave.py](./workflows/fix_wave.py)（Wave A 共享底座单路改 → Wave B 业务页按严格互斥白名单并发改 → `verify-dirty` 校验零越界且未碰开局脏文件 → **仅跑 Fast Gate**）。
@@ -72,11 +72,11 @@ description: >-
   4. **脱敏喂料**：`anchor_lint.sanitize_facts_for_blind_p1` 剔除一切源码路径、历史分与目标分；
   5. **Beat 2**：并行 `P2-Phase2`（读源码标 `file:line` 并区分 `product` vs `fixture` 根因）+ **语义成组切片 `P1`**（8–12 张/片，同业务域跨端+深浅强绑定，只读沙箱）+ 跨片校准；
   6. **确定性算分与出报**：`scoring.py` 两层算分（Profile A/B 动态归一化、P0/P1 硬封顶、深浅/分宿主对称预警、2 轮平台熔断）→ `report_gen.py` 自动复制精选实机图到当前对话 Artifact 目录并生成固定三段图文文档（**一、参考基准含实际加载 Rubric 文件与行数 / 二、量化评分与 `carousel` 实机图 / 三、下轮可执行零冲突改造路径**）。
-- **Spot-Verify 定点复拍快车道（R10 方案 B 同款）**：收官前只剩少量明确 P0/P1 时，修完后可直接调用 [spot_verify.py](./workflows/spot_verify.py) 仅复拍受影响屏并生成 Before/After 实机对比图卡，经用户肉眼签收后直通阶段 4。
+- **Spot-Verify 定点复拍快车道**：收官前只剩少量明确 P0/P1 时，修完后可直接调用 [spot_verify.py](./workflows/spot_verify.py) 仅复拍受影响屏并生成 Before/After 实机对比图卡，经用户肉眼签收后直通阶段 4。
 
 ---
 
-## 阶段 4：OpenSpec 归档 & R10 同款干净收官
+## 阶段 4：OpenSpec 归档 & 干净收官
 
 达到停线条件（达标 / 到轮数上限 / 平台熔断确认收口 / Spot-Verify 签收）后：
 1. **唯一一次 Final Gate 终验**：运行 `project_profile.json` 中的 `final_gate_cmds`（若仅旧 UI 断言过时，同步断言后**只单跑该支测试文件**；若为真实业务回归，修后定点复验）。

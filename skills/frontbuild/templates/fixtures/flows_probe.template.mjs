@@ -11,22 +11,22 @@ import path from 'node:path';
 
 export const FLOW_SPECS = [
   {
-    flow_id: 'F1-zero-config-onboarding',
-    name: 'Zero-config setup -> live draft test -> save -> outer status sync',
-    urlPath: '/settings',
+    flow_id: 'F1-primary-user-flow',
+    name: 'Clean-state primary task -> live draft validation -> save -> status sync',
+    urlPath: '/',
     mapped_screens: ['01-home-dark-1440x900'],
     async execute(page, stepShot) {
       // Example isolated mock gateway (decoupled from real backend)
-      await page.route('**/api/provider/test', async (route) => {
+      await page.route('**/api/example/validate', async (route) => {
         const body = route.request().postDataJSON?.() || {};
-        if (!body.baseUrl) {
-          return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: '缺少服务地址' }) });
+        if (!body.value) {
+          return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: '缺少必填项' }) });
         }
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, models: ['model-a', 'model-b'] }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, items: ['option-a', 'option-b'] }) });
       });
 
       await stepShot('01-initial');
-      return { status: 'PASS', notes: 'Replace with real zero-config click/input/assert steps for this project.' };
+      return { status: 'PASS', notes: 'Replace with real clean-state click/input/assert steps for this project.' };
     },
   },
 ];

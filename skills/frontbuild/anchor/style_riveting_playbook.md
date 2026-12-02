@@ -17,7 +17,7 @@
 ## 二、三档分流路由（已知项直接快通，绝不拖慢续跑）
 
 ### A 档 · 续跑 / 已有 `style_anchor.md`（最快 3 秒过关）
-适用：衔接 `.frontbuild/baseline/style_anchor.md` 或刚通过 `import-legacy` 导入的 R10 历史资产。
+适用：衔接 `.frontbuild/baseline/style_anchor.md` 或刚通过 `import-legacy` 导入的历史基准资产。
 1. 直接运行锚点脱敏体检：
    ```bash
    python "<SKILL_DIR>/engine/cli.py" anchor-lint "<project>/.frontbuild/baseline/style_anchor.md"
@@ -40,7 +40,7 @@
 
 ---
 
-### C 档 · 全新建站 / 彻底重塑视觉世界（复刻 R10 成功锚定 D65 暗房的 5 步组合拳）
+### C 档 · 全新建站 / 彻底重塑视觉世界（5 步完整风格铆钉流）
 适用：绿地前端项目，或用户明确要求推翻旧皮囊、重新建立独特商业美学世界观。
 
 #### Step 1 · 锁定产品真源与表面模式（`PRODUCT.md`）

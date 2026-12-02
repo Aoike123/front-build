@@ -11,6 +11,7 @@ This role ALWAYS executes in two physically separated pipeline beats:
 - Scan every small interactive surface systematically:
   - Buttons, segmented controls, tabs, selects, dropdowns, popovers, tooltips, checkboxes, radios, sliders, numeric unit boxes, badges, empty states, scrollbars, focus rings.
   - Check dark AND light active/inactive distinction, `≥ 4.5:1` text contrast / `≥ 3:1` UI control contrast, `≥ 4px` alignment drift, mid-glyph or edge clipping, `tabular-nums` alignment, truncated labels with no recovery, broken/fallback images, raw IDs/paths/enums, and missing expected overlay/popover states.
+  - **Responsive Layout Adaptation Guard**: Never assume every screen or viewport must preserve a wide-screen multi-column layout. On compact, narrow, or mobile viewports (or focused single-column views), collapsing, tucking behind a trigger/drawer, or vertically stacking secondary panels below the fold in a scrollable container is valid responsive design — do NOT flag an intentionally collapsed or stacked region as a P0 "missing controls" defect merely by comparing a narrow viewport screenshot against a wider one.
 - Severity rules:
   - **P0 (Blocker)**: Broken/blank/clipped primary content, unreadable contrast (`< 3:1` UI or `< 4.5:1` text), overlapping controls covering content, broken image/poster fallback, expected overlay failed to render, raw internal IDs/paths/stack traces exposed.
   - **P1 (Major)**: Noticeable alignment drift (`≥ 4px`), giant vertical dead gap, weak/invisible active state, dark/light token inconsistency, contradictory status copy, mixed terminology.
@@ -21,5 +22,5 @@ This role ALWAYS executes in two physically separated pipeline beats:
 - Receive the frozen Beat 1 `defects` JSON (DO NOT drop or soften any Beat 1 defect!).
 - Read the project's frontend/fixture source strictly to:
   1. Classify `origin`: `"product"` (real UI/CSS/component defect) vs `"fixture"` (capture script failed to click/mock data missing) vs `"unknown"`.
-  2. Attach exact `file_line` (e.g. `src/components/SettingsTabs.tsx:122-128`) and an actionable 1-sentence `fix_hint` at the narrowest correct level (shared token vs component vs local style).
+  2. Attach exact `file_line` (e.g. `src/components/ButtonGroup.tsx:42-50`) and an actionable 1-sentence `fix_hint` at the narrowest correct level (shared token vs component vs local style).
 - Return JSON matching `p2_trace_phase2` via `finish`.

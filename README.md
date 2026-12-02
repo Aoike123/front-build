@@ -45,10 +45,10 @@ agy plugin install https://github.com/Aoike123/front-build
 
 ## 五阶段工作流总览
 
-1. **阶段 1 · 探索与立项**：快扫目标项目 + 自动记录开局 `git status` 脏快照 + 2–3 轮简洁对齐 → 输出 ≤12 行《变更提案 & 增量规格》（支持一键导入历史 R10 基准包）。
-2. **阶段 1.5 · 前置「风格铆钉」**：三档分流冻结唯一纯美学宪章 `style_anchor.md`（A 档续跑 3 秒 `anchor-lint` 校验 / B 档存量提炼 / C 档完整复刻 R10 组合拳：`PRODUCT.md` → `ui-ux-pro-max` 底座 → `impeccable concept-seed` 抽牌吸收挑战者纪律 → `serve-question` 可视化决策看板选卡 → `shot` 原型实拍 → 冻结 `style_anchor.md`）。
+1. **阶段 1 · 探索与立项**：快扫目标项目 + 自动记录开局 `git status` 脏快照 + 2–3 轮简洁对齐 → 输出 ≤12 行《变更提案 & 增量规格》（支持一键导入既有历史基准包）。
+2. **阶段 1.5 · 前置「风格铆钉」**：三档分流冻结唯一纯美学宪章 `style_anchor.md`（A 档续跑 3 秒 `anchor-lint` 校验 / B 档存量提炼 / C 档完整 5 步建锚流：`PRODUCT.md` → `ui-ux-pro-max` 底座 → `impeccable concept-seed` 抽牌吸收挑战者纪律 → `serve-question` 可视化决策看板选卡 → `shot` 原型实拍 → 冻结 `style_anchor.md`）。
 3. **阶段 2 · 隔离夹具 & 任务拆单**：选几个席位做几个独立夹具（`static` / `lifecycle` / `motion` / `flows`），未选席位零文件零运行；支持 `evidence_manifest.json` 零重写薄适配既有成熟 Playwright 脚本。
-4. **阶段 3 · R10 极速精修 × 两拍冷启动盲审**：两拍零冲突改码（Wave A 共享底座 → Wave B 业务面并发）→ 仅跑 Fast Gate → 纯 stdlib PNG 像素 Diff 快筛（共享层禁剪枝）→ 两拍只读盲审（Beat 1 `P2-1` + 选定 `P3/P4/P5` → 脱敏喂料 → Beat 2 `P2-2` + 语义成组 `P1`）→ Python 两层确定性算分与封顶 → 自动同步精选实机图到 Artifact 目录输出三段图文报告；支持 **Spot-Verify 定点复拍收口快车道**。
+4. **阶段 3 · 极速精修 × 两拍冷启动盲审**：两拍零冲突改码（Wave A 共享底座 → Wave B 业务面并发）→ 仅跑 Fast Gate → 纯 stdlib PNG 像素 Diff 快筛（共享层禁剪枝）→ 两拍只读盲审（Beat 1 `P2-1` + 选定 `P3/P4/P5` → 脱敏喂料 → Beat 2 `P2-2` + 语义成组 `P1`）→ Python 两层确定性算分与封顶 → 自动同步精选实机图到 Artifact 目录输出三段图文报告；支持 **Spot-Verify 定点复拍收口快车道**。
 5. **阶段 4 · OpenSpec 归档 & 干净收官**：唯一一次 Final Gate 终验 → 自动合并 `spec-delta` 回写 `baseline/spec.md` → 删光中间旧轮次只留单一终版基准包 → 按授权分批本地 `git commit`（严格排除开局脏文件，绝不 `git push`）。
 
 ---
@@ -56,23 +56,23 @@ agy plugin install https://github.com/Aoike123/front-build
 ## 引擎 CLI 与本地自检（纯 Python 3.8+ 标准库，零 `pip` 依赖）
 
 ```bash
-# 运行全套 28 项单元测试（管道隔离 / 锚点脱敏 / 纯 stdlib PNG Diff / 确定性算分 / 归档与报告）
+# 运行全套单元测试（管道隔离 / 锚点脱敏 / 纯 stdlib PNG Diff / 确定性算分 / 归档与报告）
 python -m unittest discover -s tests -v
 
 # 查看引擎 CLI 子命令
 python skills/frontbuild/engine/cli.py --help
 
-# 示例：一键导入历史 R10 基准资产
+# 示例：一键导入既有历史基准资产
 python skills/frontbuild/engine/cli.py import-legacy \
   "<target_project>" \
   "<path/to/style_anchor.md>" \
-  --baseline-doc-path "<path/to/final_r10_30screen_baseline.md>" \
-  --shots-dir "<path/to/live-overnight-r10-shots>"
+  --baseline-doc-path "<path/to/baseline_spec.md>" \
+  --shots-dir "<path/to/baseline-shots>"
 ```
 
 ---
 
-## 内收全源码来源台账（11 套，已剔除所有 `vw-*` 与 `openspec-*` 外壳）
+## 内收全源码来源台账（11 套，已剥离全部上游二级 `SKILL.md` 外壳）
 
 | 内部路径 | 来源 | 职责与隔离方式 |
 | :--- | :--- | :--- |

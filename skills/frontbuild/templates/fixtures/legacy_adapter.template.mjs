@@ -2,27 +2,33 @@
  * frontbuild Thin Legacy Adapter Template (Zero-Rewrite Hook for Mature Project Fixtures)
  *
  * Use when a target project ALREADY has a mature Playwright capture script
- * (e.g. video-workbench's `scripts/dev/ui-audit-probe.ts`).
+ * (e.g. an existing UI capture or visual regression script).
  * Instead of rewriting it, invoke the existing script and emit a standard
  * `evidence_manifest.json` matching `evidence_manifest.schema.json`.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Customize these token lists during Stage 2 to match your project's naming conventions
+const KNOWN_SHELLS = ['desktop', 'mobile', 'embedded', 'standalone', 'web'];
+const DOMAIN_BUCKETS = [
+  ['settings', ['settings', 'config', 'preferences']],
+  ['overlays', ['overlay', 'dialog', 'modal', 'drawer', 'popover', 'picker', 'menu']],
+];
+
 function inferMeta(filename) {
   const stem = path.basename(filename, '.png');
   const vpMatch = stem.match(/(\d{3,4}x\d{3,4})/);
-  const theme = stem.includes('-light') ? 'light' : 'dark';
-  const shell = stem.includes('dsh') ? 'dsh' : stem.includes('antigravity') ? 'antigravity' : stem.includes('standalone') ? 'standalone' : 'web';
-  const domain =
-    stem.includes('director') || stem.includes('composition') ? 'director'
-    : stem.includes('canvas') ? 'canvas'
-    : stem.includes('settings') ? 'settings'
-    : stem.includes('assets') ? 'assets'
-    : stem.includes('skills') || stem.includes('hub') ? 'workshop'
-    : stem.includes('voice') ? 'voice'
-    : stem.includes('overlay') || stem.includes('dialog') || stem.includes('picker') ? 'overlays'
-    : 'general';
+  const theme = stem.includes('-light') ? 'light' : stem.includes('-dark') ? 'dark' : 'system';
+  const tokens = stem
+    .replace(/^\d+[-_]/, '')
+    .toLowerCase()
+    .split(/[-_]+/)
+    .filter((t) => t && t !== theme && t !== (vpMatch ? vpMatch[1] : ''));
+  const shell = KNOWN_SHELLS.find((s) => tokens.includes(s)) || 'web';
+  const remaining = tokens.filter((t) => t !== shell).join('-') || 'general';
+  const matchedBucket = DOMAIN_BUCKETS.find(([, needles]) => needles.some((n) => remaining.includes(n)));
+  const domain = matchedBucket ? matchedBucket[0] : remaining;
   const profile = ['settings', 'overlays'].includes(domain) ? 'B' : 'A';
   return {
     screen_id: stem,

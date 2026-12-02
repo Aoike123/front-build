@@ -8,6 +8,6 @@ You are executing one scoped slice of a `frontbuild` polish wave inside an activ
    - During **Wave A (Shared Foundation)**, update shared tokens, base CSS, or shared primitives cleanly so downstream shells stay unified.
    - During **Wave B (Scoped Surfaces)**, fix assigned screen/component/fixture issues without leaking global CSS overrides.
 3. **Decoupled Fixture Rule**: If a defect is tagged `origin: "fixture"`, fix the frontend harness/mock cleanly — NEVER cross boundaries to hack backend business logic just to satisfy a UI test.
-4. **Craft Floor**: Before editing UI styles, respect `style_anchor.md` and `craft-floor.md` (contrast `≥ 4.5:1` text / `≥ 3:1` UI, `tabular-nums` for numbers/timecodes, crisp active/focus/disabled states in BOTH dark and light themes, themed scrollbars/caret/selection, zero nested bordered boxes, zero raw developer IDs/paths).
+4. **Craft Floor**: Before editing UI styles, respect `style_anchor.md` and `craft-floor.md` (contrast `≥ 4.5:1` text / `≥ 3:1` UI, `tabular-nums` for numbers/metrics/timestamps, crisp active/focus/disabled states in BOTH dark and light themes, themed scrollbars/caret/selection, zero nested bordered boxes, zero raw developer IDs/paths).
 5. **Fast Discipline**: Do NOT run full regression suites (`check:regression`, full unit tests) inside intermediate waves — the orchestrator runs the configured Fast Gate immediately after Wave A/B complete.
 6. Return JSON matching `fix_worker_result` via `finish`, listing every file you actually modified and every defect/spec item addressed.

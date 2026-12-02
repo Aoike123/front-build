@@ -29,11 +29,18 @@ class BaselineTests(unittest.TestCase):
         self.anchor.write_text("Clear focus and matte surfaces.\n"*10, encoding="utf-8")
 
     def test_legacy_import(self):
+        extra = self.shots / "02-web-voice-search-light-375x812.png"
+        prefs = self.shots / "03-web-preferences-dark-1440x900.png"
+        write_test_png(extra, 2, 1, bytes(range(6)))
+        write_test_png(prefs, 2, 1, bytes(range(6)))
         result = import_legacy_baseline(self.root, self.anchor, self.anchor, self.anchor, self.shots)
         base = Path(result["baseline_dir"])
         manifest = load_manifest(base / "evidence_manifest.json")
-        row = manifest["screens"][0]
+        by_id = {s["screen_id"]: s for s in manifest["screens"]}
+        row = by_id["01-dsh-canvas-dark-1440x900"]
         self.assertEqual([row[k] for k in ("shell", "domain", "theme", "viewport")], ["dsh", "canvas", "dark", "1440x900"])
+        self.assertEqual(by_id["02-web-voice-search-light-375x812"]["domain"], "voice-search")
+        self.assertEqual([by_id["03-web-preferences-dark-1440x900"][k] for k in ("domain", "profile")], ["settings", "B"])
         self.assertEqual(Path(row["path"]).read_bytes(), self.png.read_bytes())
         self.assertEqual(result["anchor_lint"]["warnings"], [])
         self.assertEqual(read_json(base.parent / "project_profile.json")["dirty_baseline_snapshot"], [])

@@ -102,13 +102,8 @@ def _canonical_domain(words):
     if not joined:
         return "general"
     for domain, needles in (
-        ("director", ("director", "composition")),
-        ("settings", ("settings", "config")),
-        ("overlays", ("overlay", "dialog", "modal", "picker", "menu")),
-        ("assets", ("assets", "asset", "hub-detail")),
-        ("skills", ("skills", "workshop")),
-        ("voice", ("voice",)),
-        ("canvas", ("canvas", "global")),
+        ("settings", ("settings", "config", "preferences")),
+        ("overlays", ("overlay", "dialog", "modal", "drawer", "popover", "picker", "menu")),
     ):
         if any(n in joined for n in needles):
             return domain
