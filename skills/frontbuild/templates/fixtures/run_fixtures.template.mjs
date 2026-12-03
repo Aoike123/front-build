@@ -11,6 +11,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  clampConcurrency,
+  createRunId,
+  createSemaphore,
   defaultConcurrency,
   isDirectRun,
   parseCommonArgs,
@@ -27,7 +30,8 @@ export async function runDualLaneFixtures(opts = {}) {
   for (const p of opts.skipPanels || []) {
     enabled.delete(p);
   }
-  const concurrency = Math.max(1, Number(opts.concurrency) || defaultConcurrency());
+  const concurrency = clampConcurrency(opts.concurrency === undefined ? defaultConcurrency() : opts.concurrency);
+  const runId = createRunId();
   const runners = {
     captureStaticScreens: (opts.runners && opts.runners.captureStaticScreens) || captureStaticScreens,
     runLifecycleProbes: (opts.runners && opts.runners.runLifecycleProbes) || runLifecycleProbes,
@@ -42,79 +46,42 @@ export async function runDualLaneFixtures(opts = {}) {
   const needP5 = enabled.has('P5');
   const needP4 = enabled.has('P4');
 
-  const laneACount = (needStatic ? 1 : 0) + (needP3 ? 1 : 0) + (needP5 ? 1 : 0);
-  const perTaskConcurrency = laneACount > 1 ? Math.max(1, Math.floor(concurrency / laneACount)) : concurrency;
-
   // Lane A: Concurrent I/O pool across isolated BrowserContexts
-  const laneATasks = [];
-  let staticResult = null;
-  let lifecycleResult = null;
-  let flowsResult = null;
-
-  if (needStatic) {
-    laneATasks.push(
-      runners
-        .captureStaticScreens({
-          browser: opts.browser,
-          baseUrl: opts.baseUrl,
-          outDir: path.join(outDir, 'shots'),
-          only: opts.only || null,
-          concurrency: perTaskConcurrency,
-          storageState: opts.storageState || '',
-          failFast: Boolean(opts.failFast),
-        })
-        .then((res) => {
-          staticResult = res;
-        }),
-    );
-  }
-  if (needP3) {
-    laneATasks.push(
-      runners
-        .runLifecycleProbes({
-          browser: opts.browser,
-          baseUrl: opts.baseUrl,
-          outPath: path.join(outDir, 'lifecycle.json'),
-          concurrency: perTaskConcurrency,
-          storageState: opts.storageState || '',
-        })
-        .then((res) => {
-          lifecycleResult = res;
-        }),
-    );
-  }
-  if (needP5) {
-    laneATasks.push(
-      runners
-        .runFlowProbes({
-          browser: opts.browser,
-          baseUrl: opts.baseUrl,
-          outDir: path.join(outDir, 'flows'),
-          concurrency: perTaskConcurrency,
-          storageState: opts.storageState || '',
-        })
-        .then((res) => {
-          flowsResult = res;
-        }),
-    );
-  }
-
-  await Promise.all(laneATasks);
+  const fixtureOptions = {
+    browser: opts.browser,
+    baseUrl: opts.baseUrl,
+    storageState: opts.storageState || '',
+    blockExternalOrigins: opts.blockExternalOrigins,
+  };
+  const laneA = { ...fixtureOptions, concurrency, semaphore: createSemaphore(concurrency) };
+  const laneATasks = [
+    async () => needStatic && runners.captureStaticScreens({
+      ...laneA,
+      outDir: path.join(outDir, 'shots'),
+      only: opts.only || null,
+      failFast: Boolean(opts.failFast),
+    }),
+    async () => needP3 && runners.runLifecycleProbes({ ...laneA, outPath: path.join(outDir, 'lifecycle.json') }),
+    async () => needP5 && runners.runFlowProbes({ ...laneA, outDir: path.join(outDir, 'flows') }),
+  ];
+  const settled = await Promise.allSettled(laneATasks.map((run) => run()));
+  const failure = settled.find((result) => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  const [staticResult, lifecycleResult, flowsResult] = settled.map((result) => result.value);
 
   // Lane B: Serial CPU-clean exclusive motion lane (strictly AFTER Lane A finishes)
   let motionResult = null;
   if (needP4) {
     motionResult = await runners.runMotionProbes({
-      browser: opts.browser,
-      baseUrl: opts.baseUrl,
+      ...fixtureOptions,
       outDir: path.join(outDir, 'motion'),
-      storageState: opts.storageState || '',
     });
   }
 
   const staticMetrics = (staticResult && staticResult.metrics) || {};
   const manifest = {
     schema_version: '2.0',
+    run_id: runId,
     generated_at: new Date().toISOString(),
     tier: 'tier2',
     adapter: 'frontbuild-dual-lane',

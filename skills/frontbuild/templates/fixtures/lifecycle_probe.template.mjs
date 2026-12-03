@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  clampConcurrency,
   createIsolatedContext,
   defaultConcurrency,
   isDirectRun,
@@ -40,11 +41,11 @@ async function tryLoadAxeBuilder() {
   }
 }
 
-async function runSingleProbe(browser, baseUrl, spec, AxeBuilder, storageState) {
-  const { context, page } = await createIsolatedContext(browser, spec, { storageState });
+async function runSingleProbe(browser, spec, AxeBuilder, contextOpts) {
+  const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
   try {
     const checks = {};
-    await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${contextOpts.baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
     await waitForPageReady(page, { readySelector: spec.readySelector || spec.triggerSelector });
 
     const trigger = page.locator(spec.triggerSelector).first();
@@ -160,11 +161,14 @@ export async function runLifecycleProbes({
   outPath = path.resolve('.frontbuild/lifecycle.json'),
   probes = LIFECYCLE_PROBES,
   concurrency = defaultConcurrency(),
+  semaphore,
+  blockExternalOrigins,
   storageState = '',
 }) {
   const AxeBuilder = await tryLoadAxeBuilder();
-  const results = await runPool(probes, concurrency, (spec) =>
-    runSingleProbe(browser, baseUrl, spec, AxeBuilder, storageState),
+  const contextOpts = { baseUrl, storageState, blockExternalOrigins };
+  const results = await runPool(
+    probes, concurrency, (spec) => runSingleProbe(browser, spec, AxeBuilder, contextOpts), { semaphore },
   );
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(
@@ -173,7 +177,7 @@ export async function runLifecycleProbes({
       {
         generated_at: new Date().toISOString(),
         axe_available: Boolean(AxeBuilder),
-        concurrency: Math.max(1, Number(concurrency) || 1),
+        concurrency: clampConcurrency(concurrency),
         probes: results,
       },
       null,

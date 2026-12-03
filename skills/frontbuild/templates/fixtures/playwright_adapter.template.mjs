@@ -12,7 +12,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectDomSanity } from './static_capture.mjs';
-import { waitForPageReady } from './_shared_harness.mjs';
+import { createRunId, waitForPageReady } from './_shared_harness.mjs';
+
+function safeSegment(value) {
+  return String(value || 'screen').replace(/[^A-Za-z0-9_.-]/g, '_');
+}
 
 export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
   const outDir = path.resolve(opts.outDir || process.env.FRONTBUILD_OUT_DIR || '.frontbuild/tmp-shots');
@@ -34,7 +38,13 @@ export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
     ...(masks.length ? { mask: masks } : {}),
   });
 
+  const runId = opts.runId || process.env.FRONTBUILD_RUN_ID || '';
+  const testId = (opts.testInfo && opts.testInfo.testId) || opts.testId || '';
+  const retry = Number((opts.testInfo && opts.testInfo.retry) !== undefined ? opts.testInfo.retry : (opts.retry || 0));
   const entry = {
+    run_id: runId,
+    test_id: testId,
+    retry,
     screen_id: screenMeta.screen_id,
     filename,
     path: shotPath,
@@ -58,13 +68,25 @@ export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
     },
   };
 
-  const sidecarPath = path.join(outDir, `${screenMeta.screen_id}.frontbuild.json`);
-  fs.writeFileSync(sidecarPath, JSON.stringify(entry, null, 2), 'utf8');
+  // Scope sidecar by runId + screen_id (and testId when provided) so retries update
+  // cleanly without colliding across concurrent test runs.
+  const scope = runId ? `${safeSegment(runId)}.` : '';
+  const owner = testId ? `${safeSegment(testId)}.` : '';
+  const sidecarPath = path.join(outDir, `${scope}${owner}${safeSegment(screenMeta.screen_id)}.frontbuild.json`);
+  const tempPath = `${sidecarPath}.${createRunId()}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(entry, null, 2), 'utf8');
+    fs.renameSync(tempPath, sidecarPath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
   return entry;
 }
 
 export class FrontbuildManifestReporter {
   constructor(options = {}) {
+    this.inheritedRunId = process.env.FRONTBUILD_RUN_ID;
+    this.runId = this.inheritedRunId || createRunId();
     this.outDir = path.resolve(options.outDir || process.env.FRONTBUILD_OUT_DIR || '.frontbuild/tmp-shots');
     this.tier = options.tier || 'tier1';
     this.extraReports = options.extraReports || {};
@@ -73,19 +95,54 @@ export class FrontbuildManifestReporter {
   }
 
   onBegin(config) {
+    process.env.FRONTBUILD_RUN_ID = this.runId;
+    fs.mkdirSync(this.outDir, { recursive: true });
+    const prefix = `${safeSegment(this.runId)}.`;
+    for (const file of fs.readdirSync(this.outDir, { withFileTypes: true })) {
+      if (file.isFile() && file.name.startsWith(prefix) && file.name.endsWith('.frontbuild.json')) {
+        fs.unlinkSync(path.join(this.outDir, file.name));
+      }
+    }
     this.startedAt = Date.now();
     this.workers = (config && config.workers) || 1;
   }
 
   onEnd() {
+    if (!this.inheritedRunId && process.env.FRONTBUILD_RUN_ID === this.runId) {
+      delete process.env.FRONTBUILD_RUN_ID;
+    }
     if (!fs.existsSync(this.outDir)) return null;
     const files = fs
       .readdirSync(this.outDir)
       .filter((f) => f.endsWith('.frontbuild.json'))
       .sort();
-    const screens = files.map((file) => JSON.parse(fs.readFileSync(path.join(this.outDir, file), 'utf8')));
+    const screens = [];
+    const byScreen = new Map();
+    const consumed = [];
+    for (const file of files) {
+      const fullPath = path.join(this.outDir, file);
+      const entry = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+      if (entry.run_id !== this.runId) continue;
+      consumed.push(fullPath);
+      const prev = byScreen.get(entry.screen_id);
+      if (prev) {
+        if (prev.test_id && entry.test_id && prev.test_id !== entry.test_id) {
+          throw new Error(`Duplicate screen_id: ${entry.screen_id}`);
+        }
+        if ((entry.retry || 0) >= (prev.retry || 0)) {
+          byScreen.set(entry.screen_id, entry);
+        }
+      } else {
+        byScreen.set(entry.screen_id, entry);
+      }
+    }
+    for (const entry of byScreen.values()) screens.push(entry);
+    for (const fullPath of consumed) {
+      fs.rmSync(fullPath, { force: true });
+    }
     const manifest = {
       schema_version: '2.0',
+      run_id: this.runId,
       generated_at: new Date().toISOString(),
       tier: this.tier,
       adapter: 'frontbuild-playwright-reporter',

@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -21,8 +23,15 @@ def _home(root):
 
 
 def _git(root, *args, check=True):
-    return subprocess.run(["git", "-C", str(root), *args], stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, check=check)
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, check=check)
+    except FileNotFoundError:
+        raise
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError("git %s failed: %s" % (args[0], os.fsdecode(exc.stderr).strip())) from exc
+    except OSError as exc:
+        raise RuntimeError("Could not execute git %s: %s" % (args[0], exc)) from exc
 
 
 def capture_dirty_snapshot(project_root):
@@ -33,7 +42,9 @@ def capture_dirty_snapshot(project_root):
     except FileNotFoundError:
         return []
     if repo.returncode:
-        return []
+        if b"not a git repository" in repo.stderr.lower():
+            return []
+        raise RuntimeError("git rev-parse failed (%d): %s" % (repo.returncode, os.fsdecode(repo.stderr).strip()))
     top = Path(os.fsdecode(repo.stdout.rstrip(b"\r\n"))).resolve()
     entries = _git(root, "status", "--porcelain=v1", "-z", "--no-renames",
                    "--untracked-files=all", "--", ".").stdout
@@ -62,6 +73,47 @@ def capture_dirty_snapshot(project_root):
     return sorted(result)
 
 
+def capture_workspace_snapshot(project_root):
+    """Return Git dirty entries when in Git, or full workspace hashes in non-Git dirs."""
+    root = Path(project_root).resolve()
+    try:
+        repo = _git(root, "rev-parse", "--show-toplevel", check=False)
+    except FileNotFoundError:
+        return _workspace_snapshot(root)
+    if repo.returncode:
+        if b"not a git repository" in repo.stderr.lower():
+            return _workspace_snapshot(root)
+        raise RuntimeError("git rev-parse failed (%d): %s" % (repo.returncode, os.fsdecode(repo.stderr).strip()))
+    return capture_dirty_snapshot(root)
+
+
+def _workspace_snapshot(root):
+    excluded = {".git", ".frontbuild", "node_modules", "dist", "build", ".next", ".nuxt", "__pycache__"}
+    entries = []
+
+    def fail(error):
+        raise error
+
+    for folder, dirs, files in os.walk(root, onerror=fail):
+        parent = Path(folder)
+        dirs[:] = [name for name in dirs if name not in excluded]
+        for name in dirs[:]:
+            if (parent / name).is_symlink():
+                dirs.remove(name)
+                files.append(name)
+        for name in files:
+            if name in excluded:
+                continue
+            path = parent / name
+            if path.is_symlink():
+                data = os.fsencode(os.readlink(path))
+            else:
+                data = path.read_bytes()
+            entries.append(json.dumps([path.relative_to(root).as_posix(), "??", None,
+                                       hashlib.sha256(data).hexdigest()]))
+    return sorted(entries)
+
+
 def _snapshot_map(snapshot):
     result = {}
     for entry in snapshot:
@@ -70,9 +122,10 @@ def _snapshot_map(snapshot):
     return result
 
 
-def verify_dirty_protection(project_root, baseline_dirty, owned_files=None):
+def verify_dirty_protection(project_root, baseline_dirty, owned_files=None, current_snapshot=None):
     baseline = _snapshot_map(baseline_dirty)
-    current = _snapshot_map(capture_dirty_snapshot(project_root))
+    snapshot = capture_dirty_snapshot(project_root) if current_snapshot is None else current_snapshot
+    current = _snapshot_map(snapshot)
     modified = sorted(v[0] for key, v in baseline.items() if current.get(key) != v)
     owned = {os.path.normcase(Path(f).as_posix()) for f in owned_files or []}
     leaked = sorted(current[k][0] for k in current.keys() - baseline.keys() - owned) if owned_files is not None else []
@@ -228,20 +281,20 @@ def _canonical_domain(words):
     return joined
 
 
+KNOWN_SHELLS = ("desktop", "mobile", "embedded", "standalone", "web")
+
+
 def _inferred_manifest(shots, adapter, tier="legacy"):
     screens = []
     for path in sorted(shots):
-        words = re.sub(r"^\d+[-_]", "", path.stem).lower().split("-")
-        size = re.fullmatch(r"\d+x\d+", words[-1])
-        if size:
-            viewport = words.pop()
-        else:
+        words = list(filter(None, re.split(r"[-_]+", re.sub(r"^\d+[-_]", "", path.stem).lower())))
+        viewport = next((w for w in words if re.fullmatch(r"\d+x\d+", w)), None)
+        if viewport is None:
             png = decode_png(path)
             viewport = "%(width)dx%(height)d" % png
         theme = next((w for w in words if w in ("dark", "light", "system")), "system")
-        words = [w for w in words if w != theme]
-        shell = words.pop(0) if len(words) > 1 else "web"
-        domain = _canonical_domain(words)
+        shell = next((s for s in KNOWN_SHELLS if s in words), "web")
+        domain = _canonical_domain([w for w in words if w not in (theme, shell, viewport)])
         profile = "B" if domain in ("settings", "overlays") else "A"
         screens.append({"screen_id": path.stem, "filename": path.name, "path": str(path.resolve()),
                         "shell": shell, "domain": domain, "theme": theme,
@@ -272,26 +325,80 @@ def _store_evidence(stage, manifest):
     load_manifest(stage / "evidence_manifest.json")
 
 
+@contextmanager
+def _baseline_lock(home):
+    lock = home / ".baseline.lock"
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    directory_fd = None
+    if os.name == "nt":
+        # The kernel also releases this lock if the process exits abruptly.
+        flags |= os.O_TEMPORARY
+    else:
+        import fcntl
+        directory_fd = os.open(home, os.O_RDONLY)
+    deadline = time.monotonic() + 5
+    try:
+        while True:
+            try:
+                if directory_fd is not None:
+                    # Serialize orphan removal and creation. A crashed publisher
+                    # releases the directory flock even if its lock file remains.
+                    fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if lock.is_file() and not lock.is_symlink():
+                        lock.unlink()
+                fd = os.open(lock, flags, 0o600)
+                break
+            except (FileExistsError, BlockingIOError, PermissionError) as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Could not acquire baseline lock: " + str(lock)) from exc
+                time.sleep(0.05)
+        try:
+            os.write(fd, b"frontbuild")
+            yield
+        finally:
+            os.close(fd)
+            if directory_fd is not None:
+                lock.unlink()
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
 def _publish_baseline(home, populate):
     """Assemble and validate a replacement before moving the current baseline."""
+    home = Path(home).resolve()
     home.mkdir(parents=True, exist_ok=True)
-    baseline = child_path(home, "baseline")
-    with tempfile.TemporaryDirectory(dir=home) as temp:
-        stage = Path(temp) / "new"
-        old = Path(temp) / "old"
-        if baseline.exists():
-            shutil.copytree(baseline, stage)
-        else:
-            stage.mkdir()
-        populate(stage)
-        if baseline.exists():
-            baseline.rename(old)
-        try:
-            stage.rename(baseline)
-        except OSError:
+    with _baseline_lock(home):
+        baseline = child_path(home, "baseline")
+        old = child_path(home, "old")
+        if not baseline.exists():
             if old.exists():
                 old.rename(baseline)
-            raise
+            else:
+                # Earlier publishers put the backup in a TemporaryDirectory.
+                for backup in sorted(home.glob("tmp*/old")):
+                    if backup.is_dir() and backup.resolve() == backup:
+                        backup.rename(baseline)
+                        break
+        if old.exists():
+            shutil.rmtree(old)
+        with tempfile.TemporaryDirectory(dir=home) as temp:
+            stage = Path(temp) / "new"
+            if baseline.exists():
+                shutil.copytree(baseline, stage)
+            else:
+                stage.mkdir()
+            populate(stage)
+            if baseline.exists():
+                baseline.rename(old)
+            try:
+                stage.rename(baseline)
+            except OSError:
+                if old.exists():
+                    old.rename(baseline)
+                raise
+            if old.exists():
+                shutil.rmtree(old)
     return baseline
 
 

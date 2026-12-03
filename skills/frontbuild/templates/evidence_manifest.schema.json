@@ -6,6 +6,7 @@
   "required": ["schema_version", "generated_at", "tier", "screens"],
   "properties": {
     "schema_version": { "type": "string", "const": "2.0" },
+    "run_id": { "type": "string" },
     "generated_at": { "type": "string" },
     "tier": { "type": "string", "enum": ["tier0", "tier1", "tier2", "legacy"] },
     "adapter": { "type": "string" },

@@ -3,7 +3,7 @@
 import copy
 import json
 import os
-import shutil
+import re
 import tempfile
 from pathlib import Path
 
@@ -12,19 +12,23 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def write_text(path, text):
+def _write_bytes(path, data):
     """Publish complete files, including checkpoints, in one rename."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            stream.write(text.encode("utf-8"))
+            stream.write(data)
             stream.close()
             os.replace(temporary, path)
         finally:
             if temporary.exists():
                 temporary.unlink()
+
+
+def write_text(path, text):
+    _write_bytes(path, text.encode("utf-8"))
 
 
 def write_json(path, value):
@@ -37,12 +41,15 @@ def child_path(parent, name):
     if not name or name in (".", "..") or any(c in name for c in "/\\:\0"):
         raise ValueError("Expected a single path component: %r" % name)
     path = parent / name
-    if path.resolve().parent != parent or path.resolve() != path:
+    if path.is_symlink() or path.resolve() != path:
         raise ValueError("Unexpected linked path: %s" % path)
     return path
 
 
-def load_manifest(path):
+SCREEN_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def load_manifest(path, allowed_roots=None):
     """Return validated evidence with paths resolved against its manifest."""
     path = Path(path).resolve()
     data = read_json(path)
@@ -51,20 +58,28 @@ def load_manifest(path):
     ids = [s["screen_id"] for s in data["screens"]]
     if len(set(ids)) != len(ids) or not all(ids):
         raise ValueError("Screen IDs must be nonempty and unique")
+    roots = None if allowed_roots is None else [Path(root).resolve() for root in allowed_roots]
+
+    def resolve(base, name):
+        resolved = (base / name).resolve()
+        if roots is not None and not any(root == resolved or root in resolved.parents for root in roots):
+            raise ValueError("Evidence path outside allowed roots: " + str(resolved))
+        return str(resolved)
+
     for screen in data["screens"]:
-        if screen["path"]:
-            screen["path"] = str((path.parent / screen["path"]).resolve())
+        if screen["path"] or roots is not None:
+            screen["path"] = resolve(path.parent, screen["path"])
     for key in ("lifecycle_report", "motion_report", "flows_report"):
         if data.get(key):
-            data[key] = str((path.parent / data[key]).resolve())
+            data[key] = resolve(path.parent, data[key])
     for key in ("filmstrips", "flow_shots"):
         if key in data:
-            data[key] = [str((path.parent / item).resolve()) for item in data[key]]
+            data[key] = [resolve(path.parent, item) for item in data[key]]
     if data.get("flows_report"):
         report = Path(data["flows_report"])
         shots = list(data.get("flow_shots", []))
         def collect(name):
-            shots.append(str((report.parent / name).resolve()))
+            shots.append(resolve(report.parent, name))
             return name
         _map_png_refs(read_json(report), collect)
         if shots:
@@ -144,7 +159,7 @@ def copy_probe_reports(manifest, dest, staged_images, relative=False):
         if not manifest.get(key):
             continue
         source = Path(manifest[key])
-        target = dest / (key + ".json")
+        target = child_path(dest, key + ".json")
         def relocate(name):
             original = str((source.parent / name).resolve())
             staged = staged_images.get(original)
@@ -152,7 +167,7 @@ def copy_probe_reports(manifest, dest, staged_images, relative=False):
         if key in ("motion_report", "flows_report"):
             write_json(target, _map_png_refs(read_json(source), relocate))
         elif source.resolve() != target.resolve():
-            shutil.copyfile(source, target)
+            _write_bytes(target, source.read_bytes())
         manifest[key] = target.name if relative else str(target)
 
 

@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  clampConcurrency,
   createIsolatedContext,
   defaultConcurrency,
   isDirectRun,
@@ -25,7 +26,7 @@ export const FLOW_SPECS = [
     readySelector: 'main',
     harPath: '',
     mapped_screens: ['01-home-dark-1440x900'],
-    async execute(page, stepShot) {
+    async setupRoutes(context, page) {
       await page.route('**/api/example/validate', async (route) => {
         const body = route.request().postDataJSON ? route.request().postDataJSON() || {} : {};
         if (!body.value) {
@@ -41,15 +42,16 @@ export const FLOW_SPECS = [
           body: JSON.stringify({ ok: true, items: ['option-a', 'option-b'] }),
         });
       });
-
+    },
+    async execute(page, stepShot) {
       await stepShot('01-initial');
       return { status: 'PASS', notes: 'Replace with real clean-state click/input/assert steps for this project.' };
     },
   },
 ];
 
-async function runSingleFlow(browser, baseUrl, outDir, spec, storageState) {
-  const { context, page } = await createIsolatedContext(browser, spec, { storageState });
+async function runSingleFlow(browser, outDir, spec, contextOpts) {
+  const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
   const shots = [];
   const stepShot = async (label) => {
     const sp = path.join(outDir, 'shots', `${spec.flow_id}-${label}.png`);
@@ -60,7 +62,7 @@ async function runSingleFlow(browser, baseUrl, outDir, spec, storageState) {
     if (typeof spec.setupRoutes === 'function') {
       await spec.setupRoutes(context, page);
     }
-    await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${contextOpts.baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
     await waitForPageReady(page, { readySelector: spec.readySelector });
     const res = await spec.execute(page, stepShot);
     return { flow_id: spec.flow_id, name: spec.name, mapped_screens: spec.mapped_screens, shots, ...res };
@@ -78,18 +80,21 @@ export async function runFlowProbes({
   outDir = path.resolve('.frontbuild/flows'),
   flows: flowSpecs = FLOW_SPECS,
   concurrency = defaultConcurrency(),
+  semaphore,
+  blockExternalOrigins,
   storageState = '',
 }) {
   fs.mkdirSync(path.join(outDir, 'shots'), { recursive: true });
-  const flows = await runPool(flowSpecs, concurrency, (spec) =>
-    runSingleFlow(browser, baseUrl, outDir, spec, storageState),
+  const contextOpts = { baseUrl, storageState, blockExternalOrigins };
+  const flows = await runPool(
+    flowSpecs, concurrency, (spec) => runSingleFlow(browser, outDir, spec, contextOpts), { semaphore },
   );
   const flowShots = flows.reduce((acc, f) => acc.concat(f.shots || []), []);
   const outJson = path.join(outDir, 'flows.json');
   fs.writeFileSync(
     outJson,
     JSON.stringify(
-      { generated_at: new Date().toISOString(), concurrency: Math.max(1, Number(concurrency) || 1), flows },
+      { generated_at: new Date().toISOString(), concurrency: clampConcurrency(concurrency), flows },
       null,
       2,
     ),

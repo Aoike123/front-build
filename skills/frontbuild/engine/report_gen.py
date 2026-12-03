@@ -40,6 +40,8 @@ def copy_images(image_paths, dest):
             while target.name.casefold() in used and used[target.name.casefold()] != source:
                 target = dest / ("copy-" + target.name)
         used[target.name.casefold()] = source
+        if target.is_symlink() and dest not in target.resolve().parents:
+            raise ValueError("Image target links outside destination: " + str(target))
         if source != target:
             with tempfile.NamedTemporaryFile(dir=dest, delete=False) as stream:
                 temporary = Path(stream.name)

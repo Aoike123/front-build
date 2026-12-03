@@ -14,7 +14,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  clampConcurrency,
   createIsolatedContext,
+  createRunId,
   defaultConcurrency,
   isDirectRun,
   parseCommonArgs,
@@ -68,11 +70,8 @@ export async function collectDomSanity(page) {
   }, LEAK_PATTERNS.map((r) => ({ source: r.source, flags: r.flags })));
 }
 
-async function captureSingleScreen(browser, baseUrl, outDir, spec, storageState) {
-  const { context, page } = await createIsolatedContext(browser, spec, {
-    freezeStatic: true,
-    storageState,
-  });
+async function captureSingleScreen(browser, outDir, spec, contextOpts) {
+  const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
   try {
     const pageErrors = [];
     const failedAssets = [];
@@ -83,7 +82,7 @@ async function captureSingleScreen(browser, baseUrl, outDir, spec, storageState)
       }
     });
 
-    await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${contextOpts.baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
     for (const act of spec.actions || []) {
       if (act.type === 'click') await page.locator(act.selector).first().click();
       if (act.type === 'waitMs') await page.waitForTimeout(act.ms);
@@ -140,6 +139,8 @@ export async function captureStaticScreens({
   screens = SCREENS,
   only = null,
   concurrency = defaultConcurrency(),
+  semaphore,
+  blockExternalOrigins,
   storageState = '',
   failFast = false,
 }) {
@@ -148,11 +149,12 @@ export async function captureStaticScreens({
   const startedAt = Date.now();
   let retriedScreens = 0;
   let failedScreens = 0;
+  const contextOpts = { baseUrl, storageState, blockExternalOrigins, freezeStatic: true };
 
   const captured = await runPool(targets, concurrency, async (spec) => {
     try {
       const { value, retries } = await withRetry(
-        () => captureSingleScreen(browser, baseUrl, outDir, spec, storageState),
+        () => captureSingleScreen(browser, outDir, spec, contextOpts),
         1,
       );
       if (retries > 0) retriedScreens += 1;
@@ -187,13 +189,13 @@ export async function captureStaticScreens({
         },
       };
     }
-  });
+  }, { semaphore });
 
   return {
     screens: captured,
     metrics: {
       capture_ms: Date.now() - startedAt,
-      concurrency: Math.max(1, Number(concurrency) || 1),
+      concurrency: clampConcurrency(concurrency),
       retried_screens: retriedScreens,
       failed_screens: failedScreens,
     },
@@ -228,6 +230,7 @@ async function main() {
       JSON.stringify(
         {
           schema_version: '2.0',
+          run_id: createRunId(),
           generated_at: new Date().toISOString(),
           tier: 'tier2',
           adapter: 'frontbuild-static-capture',

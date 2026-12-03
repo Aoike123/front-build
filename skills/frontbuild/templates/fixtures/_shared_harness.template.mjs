@@ -9,13 +9,19 @@
  * - Deterministic page readiness gate (`waitForPageReady`: replaces brittle networkidle)
  * - Unified CLI argument parsing (`parseCommonArgs`) & entry guard (`isDirectRun`)
  */
+import crypto from 'node:crypto';
 import http from 'node:http';
+import fs from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+export function createRunId() {
+  return typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+}
 
 export function defaultConcurrency() {
   const cpus = os.cpus ? os.cpus().length : 4;
@@ -35,17 +41,29 @@ export function getFreePort() {
   });
 }
 
-export function killTree(child) {
-  if (!child || child.killed) return;
+export async function killTree(child) {
+  if (!child || !child.pid) return;
   if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/f', '/t'], { stdio: 'ignore' });
-  } else {
+    const result = spawnSync('taskkill', ['/pid', String(child.pid), '/f', '/t'], { stdio: 'ignore' });
+    if (result.status !== 0 && child.exitCode === null && child.signalCode === null && child.kill()) {
+      throw result.error || new Error(`taskkill failed to clean up the preview process tree (exit ${result.status})`);
+    }
+    return;
+  }
+  function signalTree(signal) {
     try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore already exited child
+      return process.kill(-child.pid, signal);
+    } catch (err) {
+      if (err.code !== 'ESRCH') throw err;
+      return child.exitCode === null && child.signalCode === null && child.kill(signal);
     }
   }
+  if (!signalTree('SIGTERM')) return;
+  for (let i = 0; i < 10; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (!signalTree(0)) return;
+  }
+  signalTree('SIGKILL');
 }
 
 function probeHttpOnce(urlStr, timeoutMs = 2000) {
@@ -75,9 +93,10 @@ function probeHttpOnce(urlStr, timeoutMs = 2000) {
   });
 }
 
-export async function waitForHttp(urlStr, timeoutMs = 20000) {
+export async function waitForHttp(urlStr, timeoutMs = 20000, isStopped = () => false) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (isStopped()) return;
     if (await probeHttpOnce(urlStr)) return;
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -92,38 +111,86 @@ export async function withPreviewServer(opts, fn) {
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const defaultCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const serverCmd = options.serverCmd || defaultCmd;
-  const serverArgs = options.serverArgs || [
-    'vite',
-    'preview',
-    '--host',
-    '127.0.0.1',
-    '--port',
-    String(port),
-    '--strictPort',
-  ];
+  const viteBin = path.resolve(process.cwd(), 'node_modules/vite/bin/vite.js');
+  const previewArgs = ['preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'];
+  const args = options.serverArgs || ['vite', ...previewArgs];
+  const useLocalVite = !options.serverCmd && args[0] === 'vite' && fs.existsSync(viteBin);
+  const serverCmd = options.serverCmd || (useLocalVite ? process.execPath : defaultCmd);
+  const serverArgs = useLocalVite ? [viteBin, ...args.slice(1)] : args;
   const env = { ...process.env, FRONTBUILD_MOCK: '1', ...(options.env || {}) };
-  const serverProc = spawn(serverCmd, serverArgs, { stdio: 'ignore', env });
+  const serverProc = spawn(serverCmd, serverArgs, {
+    stdio: 'ignore', env,
+    shell: process.platform === 'win32' && !options.serverCmd && !useLocalVite,
+    detached: process.platform !== 'win32',
+  });
+  let stopped = false;
+  const onSignal = () => {
+    stopped = true;
+    killTree(serverProc).catch(() => {});
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  const launchFailure = new Promise((_, reject) => {
+    serverProc.once('error', reject);
+    serverProc.once('exit', (code, signal) => {
+      reject(new Error(`Preview server exited before readiness (${signal || code})`));
+    });
+  });
   try {
-    await waitForHttp(baseUrl, options.timeoutMs || 20000);
+    await Promise.race([launchFailure, waitForHttp(baseUrl, options.timeoutMs || 20000, () => stopped)]);
     return await fn(baseUrl);
   } finally {
-    killTree(serverProc);
+    stopped = true;
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    await killTree(serverProc);
   }
 }
 
-export async function runPool(items, concurrency, workerFn) {
+export function clampConcurrency(limit) {
+  return Math.min(4, Math.max(1, Math.floor(Number(limit)) || 1));
+}
+
+export function createSemaphore(limit) {
+  let available = clampConcurrency(limit);
+  const waiting = [];
+  return {
+    acquire() {
+      if (!available) return new Promise((resolve) => waiting.push(resolve));
+      available--;
+      return Promise.resolve();
+    },
+    release() {
+      if (waiting.length) waiting.shift()();
+      else available++;
+    },
+  };
+}
+
+export async function runPool(items, concurrency, workerFn, opts = {}) {
   const list = Array.isArray(items) ? items : [];
   if (list.length === 0) return [];
-  const limit = Math.min(list.length, Math.max(1, Number(concurrency) || 1));
+  const limit = Math.min(list.length, clampConcurrency(concurrency));
   const results = new Array(list.length);
   let cursor = 0;
+  let aborted = false;
+  let firstError;
 
   async function worker() {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= list.length) break;
-      results[idx] = await workerFn(list[idx], idx);
+    try {
+      while (!aborted && cursor < list.length) {
+        const idx = cursor++;
+        if (opts.semaphore) await opts.semaphore.acquire();
+        try {
+          if (aborted) return;
+          results[idx] = await workerFn(list[idx], idx);
+        } finally {
+          if (opts.semaphore) opts.semaphore.release();
+        }
+      }
+    } catch (err) {
+      if (!aborted) firstError = err;
+      aborted = true;
     }
   }
 
@@ -131,7 +198,8 @@ export async function runPool(items, concurrency, workerFn) {
   for (let i = 0; i < limit; i++) {
     workers.push(worker());
   }
-  await Promise.all(workers);
+  await Promise.allSettled(workers);
+  if (aborted) throw firstError;
   return results;
 }
 
@@ -171,39 +239,60 @@ export async function createIsolatedContext(browser, spec, opts = {}) {
     contextOptions.storageState = storageState;
   }
 
+  if (spec && spec.harPath) contextOptions.serviceWorkers = 'block';
   const context = await browser.newContext(contextOptions);
-  if (spec && spec.harPath && typeof context.routeFromHAR === 'function') {
-    await context.routeFromHAR(spec.harPath, {
-      url: spec.harUrl || '**/api/**',
-      update: false,
-    });
+  try {
+    if (spec && spec.harPath) {
+      await context.routeFromHAR(spec.harPath, {
+        url: spec.harUrl || '**/api/**',
+        update: false,
+      });
+    }
+    const base = opts.baseUrl && new URL(opts.baseUrl);
+    const blockExternal = opts.blockExternalOrigins === undefined
+      ? base && ['127.0.0.1', 'localhost'].includes(base.hostname)
+      : opts.blockExternalOrigins;
+    if (blockExternal) {
+      const allowed = new Set((spec && spec.allowExternalOrigins) || []);
+      if (base) allowed.add(base.origin);
+      // Playwright tries the newest route first. Keep same-origin HAR replay in the chain.
+      await context.route('**/*', (route) => {
+        const request = route.request();
+        if (['xhr', 'fetch'].includes(request.resourceType()) && !allowed.has(new URL(request.url()).origin)) {
+          return route.abort();
+        }
+        return route.fallback();
+      });
+    }
+    const page = await context.newPage();
+    if (spec && spec.fixedTime && page.clock && typeof page.clock.install === 'function') {
+      await page.clock.install({ time: new Date(spec.fixedTime) });
+    }
+    if (opts.freezeStatic) {
+      await page.addInitScript(() => {
+        const inject = () => {
+          if (document.querySelector('style[data-frontbuild-freeze]')) return;
+          const style = document.createElement('style');
+          style.setAttribute('data-frontbuild-freeze', '1');
+          style.textContent = [
+            '*, *::before, *::after {',
+            '  caret-color: transparent !important;',
+            '  transition-duration: 0s !important;',
+            '  animation-duration: 0s !important;',
+            '}',
+          ].join('\n');
+          const target = document.head || document.documentElement;
+          if (target) target.appendChild(style);
+        };
+        if (document.head || document.documentElement) inject();
+        else document.addEventListener('DOMContentLoaded', inject, { once: true });
+      });
+    }
+    return { context, page };
+  } catch (err) {
+    await context.close().catch(() => {});
+    throw err;
   }
-  const page = await context.newPage();
-
-  if (spec && spec.fixedTime && page.clock && typeof page.clock.install === 'function') {
-    await page.clock.install({ time: new Date(spec.fixedTime) });
-  }
-  if (opts.freezeStatic) {
-    await page.addInitScript(() => {
-      const inject = () => {
-        if (document.querySelector('style[data-frontbuild-freeze]')) return;
-        const style = document.createElement('style');
-        style.setAttribute('data-frontbuild-freeze', '1');
-        style.textContent = [
-          '*, *::before, *::after {',
-          '  caret-color: transparent !important;',
-          '  transition-duration: 0s !important;',
-          '  animation-duration: 0s !important;',
-          '}',
-        ].join('\n');
-        const target = document.head || document.documentElement;
-        if (target) target.appendChild(style);
-      };
-      if (document.head || document.documentElement) inject();
-      else document.addEventListener('DOMContentLoaded', inject, { once: true });
-    });
-  }
-  return { context, page };
 }
 
 export async function waitForPageReady(page, opts = {}) {
@@ -223,7 +312,7 @@ export async function waitForPageReady(page, opts = {}) {
       stateReady = false;
     }
   }
-  const fontsReady = await page.evaluate(async () => {
+  const assetsReady = page.evaluate(async () => {
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
@@ -235,7 +324,16 @@ export async function waitForPageReady(page, opts = {}) {
     await new Promise((resolve) => requestAnimationFrame(() => resolve()));
     return true;
   });
-  return { stateReady, fontsReady };
+  let timer;
+  try {
+    const fontsReady = await Promise.race([
+      assetsReady,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    return { stateReady, fontsReady };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function parseCommonArgs(argv) {
@@ -256,7 +354,7 @@ export function parseCommonArgs(argv) {
     else if (arg === '--out' && argv[i + 1]) opts.out = path.resolve(argv[++i]);
     else if (arg === '--base-url' && argv[i + 1]) opts.baseUrl = argv[++i];
     else if (arg === '--storage-state' && argv[i + 1]) opts.storageState = path.resolve(argv[++i]);
-    else if (arg === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(1, Number(argv[++i]) || 1);
+    else if (arg === '--concurrency' && argv[i + 1]) opts.concurrency = clampConcurrency(argv[++i]);
     else if (arg === '--fail-fast') opts.failFast = true;
     else if (arg === '--only' && argv[i + 1]) {
       opts.only = new Set(argv[++i].split(',').map((s) => s.trim()).filter(Boolean));

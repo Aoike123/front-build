@@ -4,6 +4,7 @@ paths), and its tasks. Gates and redlines come from the project profile. Supply
 skill_root for a host without __file__ when running outside the plugin workspace.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -16,8 +17,8 @@ sys.path.insert(0, str(SKILL_ROOT))
 
 from engine import read_json, write_json
 from engine.scoring import SHARED_GLOBS, shared_file
-from engine.spec_baseline import capture_dirty_snapshot, verify_dirty_protection
-from workflows import encoded, round_dir, run_commands, run_tasks
+from engine.spec_baseline import capture_dirty_snapshot, capture_workspace_snapshot, verify_dirty_protection
+from workflows import encoded, round_dir, run_commands, run_tasks, save_checkpoint
 
 
 def _owned(root, name):
@@ -67,56 +68,108 @@ async def main(config, runtime=None):
     if any(_owned(root, p) in protected for p in owned):
         raise ValueError("A worker was assigned a pre-existing dirty file")
 
-    def verify(baseline, allowed):
-        result = verify_dirty_protection(root, baseline, allowed)
+    def verify(baseline, allowed, current_snapshot=None):
+        result = verify_dirty_protection(root, baseline, allowed, current_snapshot=current_snapshot)
         write_json(directory / "dirty_protection.json", result)
         if not result["ok"]:
             raise ValueError("Dirty protection failed: " + encoded(result))
 
     verify(base, None)
-    def freeze_unowned(allowed):
+    def freeze_unowned(snapshot, allowed):
         keys = {_owned(root, p) for p in allowed}
-        return [entry for entry in capture_dirty_snapshot(root)
+        return [entry for entry in snapshot
                 if os.path.normcase(json.loads(entry)[0]) not in keys]
 
+    def owned_state(names, snapshot):
+        entries = {os.path.normcase(row[0]): row[1:] for row in map(json.loads, snapshot)}
+        state = {}
+        for name in names:
+            key = _owned(root, name)
+            path = root / key
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+            state[key] = [digest, entries.get(key)]
+        return state
+
+    start = capture_workspace_snapshot(root)
+    starting_state = owned_state(owned, start)
     boundary = directory / "raw/ownership.json"
-    if not boundary.exists():
-        write_json(boundary, freeze_unowned(owned))
-    initial = read_json(boundary)
-    verify(initial, owned)
+    saved = read_json(boundary) if boundary.exists() else freeze_unowned(start, owned)
+    if isinstance(saved, list):
+        # Older boundaries recorded only unowned files.
+        saved = {"unowned": saved, "owned": starting_state.copy()}
+        write_json(boundary, saved)
+    elif starting_state.keys() - saved["owned"].keys():
+        for key, state in starting_state.items():
+            saved["owned"].setdefault(key, state)
+        write_json(boundary, saved)
+    initial = saved["unowned"]
+    verify(initial, owned, current_snapshot=start)
+    pending = {}
 
     async def execute(workers):
         allowed = [name for w in workers for name in w["owned_files"]]
-        snapshot = freeze_unowned(allowed)
+        snapshot = freeze_unowned(capture_workspace_snapshot(root), allowed)
         def job(worker):
+            keys = {_owned(root, name) for name in worker["owned_files"]}
             def check(result):
                 if result["worker_id"] != worker["worker_id"] or any(
-                    _owned(root, p) not in {_owned(root, name) for name in worker["owned_files"]}
+                    _owned(root, p) not in keys
                     for p in result["files_changed"]
                 ):
                     raise ValueError("Worker reported a file outside its assignment")
+            def check_checkpoint(cached):
+                result = cached.get("result") or {}
+                changed = {key for key in keys if starting_state[key] != saved["owned"][key]}
+                return (cached.get("owned_file_hashes") == {key: starting_state[key][0] for key in keys}
+                        and result.get("status") == "done"
+                        and changed == {_owned(root, p) for p in result.get("files_changed", [])})
             return {"name": "fix-" + worker["worker_id"], "schema": "fix_worker_result", "type_name": "self",
                     "prompt": "Read " + str(SKILL_ROOT / "roles/fix_worker.md") +
-                    "\nWork in " + str(root) + ". Edit only your owned files. Respect these redlines and tasks:\n" +
-                    encoded({"assignment": worker, "redlines": profile["redlines"]}), "check": check}
+                    "\nWork in " + str(root) + ". Edit only your owned files. Include prior edits from this "
+                    "wave in files_changed on retry. Respect these redlines and tasks:\n" +
+                    encoded({"assignment": worker, "redlines": profile["redlines"]}), "check": check,
+                    "check_checkpoint": check_checkpoint}
         try:
-            results = await run_tasks(runtime, directory / "raw", [job(w) for w in workers])
+            results = await run_tasks(runtime, directory / "raw", [job(w) for w in workers],
+                                      save_checkpoints=False, pending_checkpoints=pending)
         finally:
-            verify(snapshot, allowed)
+            now = capture_workspace_snapshot(root)
+            verify(snapshot, allowed, current_snapshot=now)
             verify(base, None)
         incomplete = [r for r in results if r["status"] != "done"]
         if incomplete:
-            for result in incomplete:
-                (directory / "raw" / ("fix-" + result["worker_id"] + ".json")).unlink()
             raise RuntimeError("Incomplete work: " + encoded(incomplete))
+        verify_reported(workers, results)
         return results
+
+    def verify_reported(workers, results):
+        final = owned_state([p for w in workers for p in w["owned_files"]], capture_workspace_snapshot(root))
+        for worker, result in zip(workers, results):
+            name = "fix-" + worker["worker_id"]
+            keys = {_owned(root, p) for p in worker["owned_files"]}
+            changed = {key for key in keys if final[key] != saved["owned"][key]}
+            reported = {_owned(root, p) for p in result["files_changed"]}
+            if changed != reported:
+                raise ValueError("Workspace diff disagrees with files_changed for %s: actual=%s reported=%s" %
+                                 (name, sorted(changed), sorted(reported)))
+            if name in pending:
+                pending[name]["owned_file_hashes"] = {key: final[key][0] for key in sorted(keys)}
+            elif any(starting_state[key] != final[key] for key in keys):
+                raise ValueError("Checkpointed files changed during this wave: " + name)
 
     runtime["phase"]("Wave A · shared foundation")
     first = await execute(a) if a else []
     runtime["phase"]("Wave B · disjoint surfaces")
     second = await execute(b) if b else []
-    verify(initial, owned)
-    await run_commands(runtime, profile["fast_gate_cmds"], root)
+    verify(initial, owned, current_snapshot=capture_workspace_snapshot(root))
+    try:
+        await run_commands(runtime, profile["fast_gate_cmds"], root)
+    finally:
+        verify(base, None)
+        verify(initial, owned, current_snapshot=capture_workspace_snapshot(root))
+    verify_reported(a + b, first + second)
+    for name, checkpoint in pending.items():
+        save_checkpoint(directory / "raw", name, checkpoint)
     return first + second
 
 

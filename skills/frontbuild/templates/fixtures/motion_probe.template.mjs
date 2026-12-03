@@ -26,6 +26,7 @@ export const MOTION_PROBES = [
     readySelector: 'main',
     triggerSelector: '[data-testid="open-settings"]',
     targetSelector: '[role="dialog"]',
+    backdropSelector: '[data-testid="dialog-backdrop"]',
     closeKey: 'Escape',
     mapped_screens: ['01-home-dark-1440x900'],
   },
@@ -44,12 +45,13 @@ const NON_COMPOSITOR_PROPS = [
   'filter',
 ];
 
-async function measureWindow(page, triggerFn, durationMs = 320) {
+async function measureWindow(page, triggerFn, targetSelector, durationMs = 320) {
   await page.evaluate(() => {
-    window.__fbMotion = { deltas: [], cls: 0, loafs: [], last: performance.now(), running: true };
+    const motion = { deltas: [], cls: 0, loafs: [], last: performance.now(), running: true };
+    window.__fbMotion = motion;
     const clsObs = new PerformanceObserver((list) => {
       for (const e of list.getEntries()) {
-        if (!e.hadRecentInput) window.__fbMotion.cls += e.value || 0;
+        if (!e.hadRecentInput) motion.cls += e.value || 0;
       }
     });
     try { clsObs.observe({ type: 'layout-shift', buffered: false }); } catch {}
@@ -58,7 +60,7 @@ async function measureWindow(page, triggerFn, durationMs = 320) {
     try {
       loafObs = new PerformanceObserver((list) => {
         for (const e of list.getEntries()) {
-          window.__fbMotion.loafs.push(Number((e.duration || 0).toFixed(2)));
+          motion.loafs.push(Number((e.duration || 0).toFixed(2)));
         }
       });
       loafObs.observe({ type: 'long-animation-frame', buffered: false });
@@ -66,20 +68,21 @@ async function measureWindow(page, triggerFn, durationMs = 320) {
       loafObs = null;
     }
 
-    window.__fbMotion.observers = [clsObs, loafObs].filter(Boolean);
+    motion.observers = [clsObs, loafObs].filter(Boolean);
     const tick = (now) => {
-      if (!window.__fbMotion.running) return;
-      window.__fbMotion.deltas.push(now - window.__fbMotion.last);
-      window.__fbMotion.last = now;
+      if (!motion.running) return;
+      motion.deltas.push(now - motion.last);
+      motion.last = now;
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
   });
 
   await triggerFn();
+  const props = await scanNonCompositorProps(page, targetSelector, NON_COMPOSITOR_PROPS);
   await page.waitForTimeout(durationMs);
 
-  return page.evaluate(() => {
+  const metrics = await page.evaluate(() => {
     window.__fbMotion.running = false;
     for (const obs of window.__fbMotion.observers || []) {
       try { obs.disconnect(); } catch {}
@@ -100,13 +103,14 @@ async function measureWindow(page, triggerFn, durationMs = 320) {
       maxLoafMs: loafs.length ? Math.max(...loafs) : 0,
     };
   });
+  return { metrics, props };
 }
 
 async function scanNonCompositorProps(page, targetSelector, banned) {
-  return page.evaluate((sel, bannedList) => {
+  return page.evaluate(({ sel, bannedList }) => {
     const found = new Set();
-    const el = document.querySelector(sel);
-    if (el) {
+    const elements = Array.from(document.querySelectorAll(sel));
+    for (const el of elements) {
       const tp = getComputedStyle(el).transitionProperty.split(',').map((s) => s.trim());
       for (const p of tp) {
         if (bannedList.includes(p)) found.add(p);
@@ -116,7 +120,7 @@ async function scanNonCompositorProps(page, targetSelector, banned) {
       for (const anim of document.getAnimations()) {
         const eff = anim.effect;
         const target = eff && eff.target;
-        if (!target || (el && !el.contains(target) && target !== el)) continue;
+        if (!target || !elements.some((el) => el.contains(target))) continue;
         if (eff && typeof eff.getKeyframes === 'function') {
           for (const kf of eff.getKeyframes()) {
             for (const key of Object.keys(kf)) {
@@ -128,15 +132,11 @@ async function scanNonCompositorProps(page, targetSelector, banned) {
       }
     }
     return Array.from(found);
-  }, targetSelector, banned);
+  }, { sel: targetSelector, bannedList: banned });
 }
 
 async function captureFilmstrip(page, spec, outDir) {
   const framePaths = [];
-  if (spec.closeKey) {
-    await page.keyboard.press(spec.closeKey);
-    await page.locator(spec.targetSelector).first().waitFor({ state: 'hidden', timeout: 1500 }).catch(() => {});
-  }
   await page.locator(spec.triggerSelector).first().click();
 
   const waapiDuration = await page.evaluate((sel) => {
@@ -196,35 +196,56 @@ export async function runMotionProbes({
   baseUrl,
   outDir = path.resolve('.frontbuild/motion'),
   probes: probeSpecs = MOTION_PROBES,
+  blockExternalOrigins,
   storageState = '',
 }) {
   fs.mkdirSync(path.join(outDir, 'frames'), { recursive: true });
   const probes = [];
   const reducedMotionSweep = [];
   const filmstrips = [];
+  const contextOpts = { baseUrl, storageState, blockExternalOrigins };
 
   // Lane B strictly runs sequentially (concurrency = 1) with an isolated context per probe
   for (const spec of probeSpecs) {
-    const { context, page } = await createIsolatedContext(browser, spec, { storageState });
+    const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
     try {
       await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
       await waitForPageReady(page, { readySelector: spec.readySelector || spec.triggerSelector });
-      const openMetrics = await measureWindow(page, () => page.locator(spec.triggerSelector).first().click());
-      const nonCompositor = await scanNonCompositorProps(page, spec.targetSelector, NON_COMPOSITOR_PROPS);
+      const layers = [spec.targetSelector, spec.scrimSelector || spec.backdropSelector].filter(Boolean);
+      const selector = layers.join(', ');
+      const open = await measureWindow(page, () => page.locator(spec.triggerSelector).first().click(), selector);
+      let close = null;
+      let closeDetached = null;
+      if (spec.closeKey) {
+        close = await measureWindow(page, () => page.keyboard.press(spec.closeKey), selector);
+        const hidden = await Promise.all(layers.map((sel) =>
+          page.locator(sel).first().waitFor({ state: 'hidden', timeout: 1500 }).then(() => true, () => false),
+        ));
+        closeDetached = hidden.every(Boolean);
+      }
+      if (!closeDetached) {
+        // Replay the entrance from the initial page even if dismissal failed or is unspecified.
+        await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
+        await waitForPageReady(page, { readySelector: spec.readySelector || spec.triggerSelector });
+      }
       const { framePaths, captureMode } = await captureFilmstrip(page, spec, outDir);
       filmstrips.push(...framePaths);
+      const metrics = close ? [open.metrics, close.metrics] : [open.metrics];
+      const nonCompositor = Array.from(new Set(open.props.concat(close ? close.props : [])));
       probes.push({
         probe_id: spec.probe_id,
         kind: spec.kind,
         mapped_screens: spec.mapped_screens,
-        openMetrics,
+        openMetrics: open.metrics,
+        closeMetrics: close && close.metrics,
+        closeDetached,
         nonCompositorProps: nonCompositor,
         capture_mode: captureMode,
         framePaths,
         status:
-          openMetrics.jank50 > 0 || openMetrics.loafCount > 0 || nonCompositor.length > 0
+          closeDetached === false || metrics.some((m) => m.jank50 > 0 || m.loafCount > 0) || nonCompositor.length > 0
             ? 'FAIL'
-            : openMetrics.p95Ms > 22
+            : metrics.some((m) => m.p95Ms > 22)
               ? 'WARN'
               : 'PASS',
       });
@@ -235,22 +256,25 @@ export async function runMotionProbes({
 
   for (const spec of probeSpecs) {
     const { context: rmCtx, page: rmPage } = await createIsolatedContext(browser, spec, {
+      ...contextOpts,
       reducedMotion: 'reduce',
-      storageState,
     });
     try {
       await rmPage.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
       await waitForPageReady(rmPage, { readySelector: spec.readySelector || spec.triggerSelector });
-      const leaks = await rmPage.evaluate(() => {
+      await rmPage.locator(spec.triggerSelector).first().click();
+      const leakSelector = [spec.targetSelector, spec.scrimSelector || spec.backdropSelector,
+        'button, [role="tab"], [role="dialog"], a'].filter(Boolean).join(', ');
+      const leaks = await rmPage.evaluate((selector) => {
         const bad = [];
-        for (const el of Array.from(document.querySelectorAll('button, [role="tab"], [role="dialog"], a')).slice(0, 120)) {
+        for (const el of document.querySelectorAll(selector)) {
           const cs = getComputedStyle(el);
           const td = parseFloat(cs.transitionDuration) || 0;
           const ad = parseFloat(cs.animationDuration) || 0;
           if (td > 0.01 || ad > 0.01) bad.push({ tag: el.tagName, cls: el.className, td, ad });
         }
         return bad.slice(0, 10);
-      });
+      }, leakSelector);
       reducedMotionSweep.push({ probe_id: `RM-${spec.probe_id}`, status: leaks.length === 0 ? 'PASS' : 'FAIL', leaks });
     } finally {
       await rmCtx.close();

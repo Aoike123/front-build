@@ -1,11 +1,14 @@
 """Shared Antigravity workflow primitives and normal Python package imports."""
 
 import ast
+import asyncio
 import hashlib
 import importlib.machinery
 import inspect
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -83,7 +86,7 @@ def round_dir(config):
     return Path(config["change_dir"]).resolve() / "rounds" / ("r%d" % number)
 
 
-async def run_tasks(runtime, raw, tasks):
+async def run_tasks(runtime, raw, tasks, save_checkpoints=True, pending_checkpoints=None, extra_fingerprint=None):
     """Wait for every sibling before surfacing failures; reuse only matching evidence."""
     schemas = read_json(SKILL_ROOT / "roles/schemas.json")
 
@@ -104,12 +107,18 @@ async def run_tasks(runtime, raw, tasks):
             prompt_key = task["prompt"]
             if task.get("neutral_dir"):
                 prompt_key = prompt_key.replace(Path(task["neutral_dir"]).as_posix(), "<visual-evidence>")
-            fingerprint = hashlib.sha256(encoded([prompt_key, schema, task.get("evidence_key")]).encode()).hexdigest()
+            material = [prompt_key, schema, task.get("evidence_key")]
+            if extra_fingerprint is not None:
+                material.append(extra_fingerprint)
+            if "extra_fingerprint" in task:
+                material.append(task["extra_fingerprint"])
+            fingerprint = hashlib.sha256(encoded(material).encode()).hexdigest()
             try:
                 cached = load_checkpoint(raw, name)
                 if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint and "result" in cached:
                     check_result(cached["result"])
-                    return cached["result"], None
+                    if "check_checkpoint" not in task or task["check_checkpoint"](cached):
+                        return cached["result"], None
             except (KeyError, ValueError):
                 pass  # An incomplete or obsolete checkpoint is recomputed.
             for trial in range(2):
@@ -121,7 +130,11 @@ async def run_tasks(runtime, raw, tasks):
                     if getattr(exc, "denied", False) or trial == 1:
                         raise
                     continue
-                save_checkpoint(raw, name, {"fingerprint": fingerprint, "result": result})
+                checkpoint = {"fingerprint": fingerprint, "result": result}
+                if save_checkpoints:
+                    save_checkpoint(raw, name, checkpoint)
+                elif pending_checkpoints is not None:
+                    pending_checkpoints[name] = checkpoint
                 return result, None
         except Exception as exc:
             return None, "%s: %s" % (name, exc)
@@ -133,24 +146,51 @@ async def run_tasks(runtime, raw, tasks):
     return [value for value, _ in outcomes]
 
 
+async def _terminate_process_tree(process):
+    if process.returncode is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/pid", str(process.pid), "/f", "/t"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    else:
+        import signal
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=2.0)
+    except asyncio.TimeoutError:
+        if os.name != "nt":
+            import signal
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                process.kill()
+        else:
+            process.kill()
+        await process.wait()
+
+
 async def _run_single_command(runtime, command, root):
-    result = await runtime["call_tool"]("run_command", CommandLine=command, Cwd=str(root),
-                                        WaitMsBeforeAsync=10000)
-    background = re.search(r"(?im)^(?:Background )?Command ID:\s*([\w-]+)", str(result))
-    while True:
-        # Ignore terminal output when interpreting the tool's status envelope.
-        status = re.split(r"(?im)^(?:Output(?: snapshot)?|Stdout|Stderr):", str(result))[0]
-        code = re.search(r"(?:exit code|exited with code)[:\s]+(-?\d+)", status, re.I)
-        if code and int(code.group(1)) == 0:
-            break
-        if code or re.search(r"\b(?:failed|error|cancell?ed)\b", status, re.I):
-            raise RuntimeError("Command failed: %s\n%s" % (command, result))
-        if re.search(r"completed successfully|\bstatus:\s*(?:done|success)\b", status, re.I):
-            break
-        if not background or not re.search(r"command id:|running|pending|in.progress", status, re.I):
-            raise RuntimeError("Unrecognized command result: " + str(result))
-        result = await runtime["call_tool"]("command_status", CommandId=background.group(1),
-                                            WaitDurationSeconds=10, OutputCharacterCount=2000)
+    if "run_shell" in runtime:
+        result = runtime["run_shell"](command, root)
+        return await result if inspect.isawaitable(result) else result
+    options = dict(cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    if os.name != "nt":
+        options["start_new_session"] = True
+    if isinstance(command, (list, tuple)):
+        process = await asyncio.create_subprocess_exec(*command, **options)
+    else:
+        process = await asyncio.create_subprocess_shell(command, **options)
+    try:
+        stdout, stderr = await process.communicate()
+    except BaseException:
+        await _terminate_process_tree(process)
+        raise
+    if process.returncode:
+        raise RuntimeError("Command failed (%d): %s\n%s\n%s" % (
+            process.returncode, command, stdout.decode(errors="replace"), stderr.decode(errors="replace")))
 
 
 async def run_commands(runtime, commands, root):
@@ -158,12 +198,16 @@ async def run_commands(runtime, commands, root):
         await _run_single_command(runtime, command, root)
 
 
-async def run_command_lanes(runtime, parallel_cmds, serial_cmds, root):
+async def run_command_lanes(runtime, parallel_cmds, serial_cmds, root, max_concurrency=4):
     """Run independent Lane A commands concurrently, then exclusive Lane B commands sequentially."""
     if parallel_cmds:
+        if not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError("max_concurrency must be a positive integer")
+        semaphore = asyncio.Semaphore(min(4, max_concurrency))
         async def _attempt(cmd):
             try:
-                await _run_single_command(runtime, cmd, root)
+                async with semaphore:
+                    await _run_single_command(runtime, cmd, root)
                 return None
             except Exception as exc:
                 return "%s: %s" % (cmd, exc)

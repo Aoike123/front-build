@@ -58,7 +58,7 @@ def main(argv=None):
     cmd = command("score", "Calculate a scorecard from both beats of panel evidence")
     cmd.add_argument("manifest", type=load_manifest)
     cmd.add_argument("--enabled-panels", nargs="+", required=True)
-    options(cmd, "p1-slices p2-traced p3 p4 p5 calibration prev-scorecard history-avgs stop-gate")
+    options(cmd, "p1-slices p2-traced p3 p4 p5 calibration prev-scorecard history-avgs stop-gate diff-report")
     cmd = command("report", "Render the bilingual round report")
     cmd.add_argument("scorecard", type=data)
     cmd.add_argument("manifest", type=load_manifest)

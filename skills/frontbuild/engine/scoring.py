@@ -106,7 +106,7 @@ def _probe_score(panel, result, screen):
 
 def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None,
                         p3=None, p4=None, p5=None, calibration=None, prev_scorecard=None,
-                        history_avgs=None, stop_gate=None):
+                        history_avgs=None, stop_gate=None, diff_report=None):
     """p2_traced accepts the phase-1 and phase-2 envelopes for each slice."""
     panels = list(normalize_weights(enabled_panels))
     gate = dict({"mode": "average", "threshold": 9.50}, **(stop_gate or {}))
@@ -119,13 +119,21 @@ def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None
     adjustments = _index((calibration or {}).get("adjustments", []), "screen_id")
     micro = _index((v for batch in p2_traced or [] for v in batch.get("screen_verdicts", [])), "screen_id")
     issues = []
+    blocker_reasons = []
+    blocked_screens = set()
     if "P2" in panels:
+        blocked_screens = {sid for sid, verdict in micro.items() if verdict.get("status") == "blocked"}
+        blocker_reasons.extend("P2 blocked: " + sid for sid in sorted(blocked_screens))
         issues.extend(dict(i, panel="P2") for batch in p2_traced or [] for i in batch.get("traced_defects", []))
     probes = {"P3": p3, "P4": p4, "P5": p5}
     for panel, result in probes.items():
         if panel in panels:
             if result is None:
                 raise ValueError("Missing " + panel + " evidence")
+            _, entries, identifier = PROBES[panel]
+            for entry in result.get(entries, []):
+                if entry.get("status") == "BLOCKER":
+                    blocker_reasons.append("%s BLOCKER: %s" % (panel, entry[identifier]))
             issues.extend(dict(i, panel=panel) for i in result.get("issues", []))
     if "P1" in panels:
         for sid, verdict in visual.items():
@@ -144,7 +152,14 @@ def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None
     fixture_p0 = sum(i["severity"] == "P0" for i in fixture)
     unknown_p0 = sum(i["severity"] == "P0" for i in unattributed)
     rows = []
+    if diff_report and diff_report.get("removed_screens"):
+        blocker_reasons.append("Removed screens: " + ", ".join(diff_report["removed_screens"]))
     for sid, screen in screens.items():
+        sanity = screen.get("sanity", {})
+        if sanity.get("state_ready") is False:
+            blocker_reasons.append(sid + ": state_ready is false")
+        if sanity.get("capture_error"):
+            blocker_reasons.append(sid + ": capture_error: " + str(sanity["capture_error"]))
         scores = {}
         if "P1" in panels:
             if sid not in visual:
@@ -169,13 +184,13 @@ def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None
         relevant = [i for i in product if sid in i["screen_ids"]]
         p0 = sum(i["severity"] == "P0" for i in relevant)
         p1 = sum(i["severity"] == "P1" for i in relevant)
-        ceiling = 7.90 if p0 else 8.70 if p1 >= 2 else 9.20 if p1 else 10
+        ceiling = 7.90 if p0 or sid in blocked_screens else 8.70 if p1 >= 2 else 9.20 if p1 else 10
         rows.append(dict(screen, panel_scores=scores, weights=weights,
                          composite=round(min(composite, ceiling), 4), product_p0=p0, product_p1=p1,
                          fixture_blockers=sum(i["severity"] in ("P0", "P1") and sid in i["screen_ids"] for i in fixture),
                          unknown_blockers=sum(i["severity"] in ("P0", "P1") and sid in i["screen_ids"] for i in unattributed)))
     values = [r["composite"] for r in rows]
-    avg = round(min(mean(values), 8.49 if product_p0 else 10), 4)
+    avg = round(min(mean(values), 8.49 if product_p0 or blocked_screens else 10), 4)
     def grouped(key):
         groups = defaultdict(list)
         for row in rows:
@@ -194,8 +209,8 @@ def compute_round_score(manifest, enabled_panels, p1_slices=None, p2_traced=None
             "product_issues": product, "fixture_issues": fixture, "product_p0": product_p0, "fixture_p0": fixture_p0,
             "unattributed_issues": unattributed, "unknown_p0": unknown_p0,
             "false_positive_issues": false_positives, "false_positive_count": len(false_positives),
-            "stop_gate": gate,
-            "stop_gate_passed": bool(met and not (product_p0 or fixture_p0 or unknown_p0)),
+            "stop_gate": gate, "blocker_reasons": blocker_reasons,
+            "stop_gate_passed": bool(met and not (product_p0 or fixture_p0 or unknown_p0 or blocker_reasons)),
             "plateau_triggered": plateau, "delta": round(avg - prev_scorecard["global_average"], 4) if prev_scorecard else None}
 
 
@@ -225,12 +240,14 @@ def compute_pruning_plan(scorecard, changed_files, diff_report=None, shared_glob
     for row in scorecard["screens"]:
         sid = row["screen_id"]
         paths = {_path(path) for path in row.get("source_paths", [])}
-        clean = not (shared or sid in touched or paths & changes or row.get("directly_touched")
+        sanity = row.get("sanity", {})
+        clean = not (shared or sid in touched or (changes and not paths) or paths & changes or row.get("directly_touched")
+                     or sanity.get("state_ready") is False or sanity.get("capture_error")
                      or row["product_p0"] or row["product_p1"] or row.get("fixture_blockers") or row.get("unknown_blockers"))
         if clean and row["composite"] >= threshold:
             pruned.append(sid)
         for panel, value in row["panel_scores"].items():
             eligible[panel].append(clean and value >= threshold)
     return {"shared_layer_touched": shared, "pruned_screens": pruned,
-            "pruned_panels": sorted(p for p, checks in eligible.items() if p not in blocked_panels and all(checks)),
+            "pruned_panels": sorted(p for p, checks in eligible.items() if checks and p not in blocked_panels and all(checks)),
             "retained_screens": [r["screen_id"] for r in scorecard["screens"] if r["screen_id"] not in pruned]}

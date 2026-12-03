@@ -83,6 +83,9 @@ Freeze a pure aesthetic charter `.frontbuild/baseline/style_anchor.md` (Priority
   5. **Score & Report**: Merge cached + live verdicts -> `scoring.py` -> save `pruning_plan.json` + `verdict_cache.json` -> `report_gen.py` stages carousel shots and writes the 3-section report.
 - **Spot-Verify Fast Path**: When few clear P0/P1 items remain, fix and run [spot_verify.py](./workflows/spot_verify.py) for Before/After comparison sign-off into Stage 4.
 
+**Non-Antigravity Hosts (Claude Code / Codex)** — When `run_workflow` is unavailable, run the fixtures and `engine/cli.py` directly.
+Dispatch blind panels through host subagents using the instructions in `roles/*.md` and the output contracts in `roles/schemas.json`.
+
 ## Stage 4 · OpenSpec Archive & Clean Handoff
 
 On stop gate pass / round limit / plateau fuse / Spot-Verify sign-off:

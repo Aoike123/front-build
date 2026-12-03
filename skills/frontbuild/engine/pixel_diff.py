@@ -35,18 +35,6 @@ def _unfilter(row, previous, stride, method):
         row[i] = (row[i] + prediction) & 255
 
 
-def _read_png_dimensions(data):
-    if len(data) < 24 or not data.startswith(SIGNATURE):
-        raise ValueError("Invalid PNG signature")
-    length, tag = struct.unpack_from(">I4s", data, 8)
-    if length != 13 or tag != b"IHDR":
-        raise ValueError("Missing PNG header")
-    width, height = struct.unpack_from(">II", data, 16)
-    if not (0 < width <= 0x7fffffff and 0 < height <= 0x7fffffff):
-        raise ValueError("Unsupported PNG dimensions")
-    return [width, height]
-
-
 def decode_png(path, data=None):
     if data is None:
         data = Path(path).read_bytes()
@@ -182,7 +170,8 @@ def diff_png_pair(prev_path, curr_path, channel_tolerance=4):
     prev_bytes = Path(prev_path).read_bytes()
     curr_bytes = Path(curr_path).read_bytes()
     if prev_bytes == curr_bytes:
-        size = _read_png_dimensions(prev_bytes)
+        decoded = decode_png(prev_path, data=prev_bytes)
+        size = [decoded["width"], decoded["height"]]
         return {"same_dimensions": True, "changed_ratio": 0.0, "mean_abs_delta": 0.0,
                 "prev_size": size, "curr_size": size}
     prev, curr = decode_png(prev_path, data=prev_bytes), decode_png(curr_path, data=curr_bytes)
