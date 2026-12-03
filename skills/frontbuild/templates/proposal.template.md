@@ -1,16 +1,16 @@
-# 变更提案与迭代契约（Proposal & Iteration Contract）
+# Proposal & Iteration Contract
 
-- **变更编号**：`{{CHANGE_ID}}`
-- **基准模式**：`衔接已有基准续跑` / `导入既有历史基准` / `全新建锚`
-- **覆盖范围**：{{页面/宿主端 × 主题（暗/亮/双）× 多画幅视口（如 1280×720 / 1440×900 / 1920×1080）}}
-- **本次盲审席位**：`{{P1, P2[, P3, P4, P5]}}`
-- **夹具档位与并发策略**：`{{Tier 0 / Tier 1 (原生运行器挂载) / Tier 2 (双泳道 Harness: Lane A 并发池 + Lane B 动效串行)}}`
-- **停线标尺**：`{{总均分 / 全屏逐屏 ≥ 9.50}}` + `0 P0`（产品与夹具均清零）
-- **轮数与节奏**：上限 `{{N 轮 / 1 轮纯盲审 / 无上限(带2轮平台熔断)}}` ｜ 每轮出图停顿抽检：`{{是 / 否}}` ｜ 首轮动作：`{{先改后审 / 先审后改}}`
-- **收官动作**：唯一一次终验 → 归档合并活规格 → 自动清理中间轮次留单一终版基准包 → 按授权分批本地提交（绝不 `git push`）
+- **Change ID**: `{{CHANGE_ID}}`
+- **Baseline Mode**: `Resume existing baseline` / `Import legacy baseline` / `New style anchor`
+- **Scope**: {{Shells/pages × Themes (dark/light/both) × Viewports (e.g. 1280x720 / 1440x900 / 1920x1080)}}
+- **Selected Panels**: `{{P1, P2[, P3, P4, P5]}}`
+- **Fixture Tier & Lanes**: `{{Tier 0 / Tier 1 (native runner) / Tier 2 (dual-lane: Lane A pool + Lane B serial motion)}}`
+- **Stop Gate**: `{{avg / per_screen >= 9.50}}` + `0 P0` (zero product & fixture blockers)
+- **Round Cadence**: Max `{{N | 1 | inf (2-round plateau fuse)}}` | Pause per round: `{{yes / no}}` | First step: `{{fix-first / audit-first}}`
+- **Handoff**: Single Final Gate -> archive delta to `baseline/spec.md` -> purge intermediate rounds -> scoped local commits only (NEVER `git push`)
 
-## 为什么做本次变更（Why & Scope）
-- {{1–3 条核心诉求或承接的 Phase 路线图}}
+## Why & Scope
+- {{1–3 core objectives or inherited roadmap phases}}
 
-## 不可破坏的外部红线契约（Redlines）
-- {{例如：保留宿主外框插槽、保留 `/api/*` 契约、不动会话前既有脏文件}}
+## Invariant Redlines
+- {{e.g. preserve host frame slots, keep `/api/*` contracts intact, never touch pre-existing dirty files}}

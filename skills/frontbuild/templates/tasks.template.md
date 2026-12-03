@@ -1,23 +1,23 @@
-# 并发精修波次任务单（Wave Tasks）
+# Wave Tasks (Zero-Conflict File Ownership)
 
-> 严格执行「两拍文件所有权零冲突」协议：Wave A 单路独占共享底座 → Wave B 多路互斥并发业务面。每完成一条勾选 `[x]` 并对应 Defect ID / Spec ID。
+> Enforce strict two-beat ownership: Wave A (single owner for shared foundation) -> Wave B (disjoint parallel surface owners). Check `[x]` and map each task to Defect/Spec IDs.
 
-## Wave A · 共享底座（单路独占，先跑完再进 Wave B）
+## Wave A · Shared Foundation (Single Owner, Completes Before Wave B)
 - **Owner**: `worker-shared`
-- **独占文件**：`{{tokens / base-style / shared primitives}}`
-- [ ] `T-A1`: {{修正共享令牌/基础组件}} *(对应 `SPEC-*` / `P0-*`)*
+- **Owned Files**: `{{tokens / base-style / shared primitives}}`
+- [ ] `T-A1`: {{Update shared tokens or primitives}} *(maps to `SPEC-*` / `P0-*`)*
 
-## Wave B · 业务表面并发（严格互斥文件白名单，禁止跨界写入）
-### Stream B1 · {{模块名}}
+## Wave B · Scoped Surfaces (Disjoint File Whitelists)
+### Stream B1 · {{Module}}
 - **Owner**: `worker-b1`
-- **独占文件**：`{{互不相交的组件/样式文件清单}}`
-- [ ] `T-B1`: {{具体改造动作}} *(对应 `SPEC-*` / `P1-*`)*
+- **Owned Files**: `{{disjoint component/style paths}}`
+- [ ] `T-B1`: {{Targeted UI/component fix}} *(maps to `SPEC-*` / `P1-*`)*
 
-### Stream B2 · {{模块名}}
+### Stream B2 · {{Module}}
 - **Owner**: `worker-b2`
-- **独占文件**：`{{互不相交的组件/样式文件清单}}`
-- [ ] `T-B2`: {{具体改造动作}} *(对应 `SPEC-*` / `P1-*`)*
+- **Owned Files**: `{{disjoint component/style paths}}`
+- [ ] `T-B2`: {{Targeted UI/component fix}} *(maps to `SPEC-*` / `P1-*`)*
 
-## 验证门禁（中间轮仅跑 Fast Gate，严禁全量回归）
-- Fast Gate：`{{typecheck + lint/consistency + build}}`
-- 重采夹具：`{{仅运行已选且未剪枝的隔离夹具}}`
+## Verification Gates (Intermediate Rounds Run Fast Gate Only)
+- Fast Gate: `{{typecheck + lint/consistency + build}}`
+- Fixtures: `{{selected & unpruned dual-lane fixture commands}}`

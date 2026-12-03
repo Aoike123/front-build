@@ -1,38 +1,38 @@
-# {{PROJECT_NAME}} · 唯一美学风格锚点（Style Anchor）
+# {{PROJECT_NAME}} · Aesthetic Style Anchor
 
-> **用途**：供每轮无上下文冷启动视觉盲审（P1）唯一锚定审美世界观，防止跨轮漂移。
-> **隔离铁律**：本文件**只定义永恒的风格世界观、审美原则与品质标尺**；严禁写入任何源码路径、CSS 类名/变量名、目标分、轮次编号或研发妥协。
+> **Purpose**: Single immutable aesthetic constitution for cold-start visual auditing (`P1`) to prevent cross-round style drift.
+> **Isolation Rule**: Define ONLY timeless visual principles, materiality, and craft standards. NEVER include file paths, class names, CSS tokens, numeric score expectations, or engineering compromises.
 
 ---
 
-## 1. 风格世界观（核心美学基因）
-- **核心意象**：{{WORLD_NAME_AND_METAPHOR}}
-- **表面模式**：{{Operate / Persuade / Read / Experience}}
-- **光环境策略**：
-  - **主世界（{{Dark / Light}}）**：{{主世界的物理材质、中性色阶与主角视觉重心定义}}
-  - **对称世界（{{Light / Dark / 单主题说明}}）**：{{对称主题的独立材质与对比度哲学，严禁机械反相}}
+## 1. Visual Worldview & Lighting Philosophy
+- **Core Metaphor**: {{WORLD_NAME_AND_METAPHOR}}
+- **Surface Mode**: {{Operate / Persuade / Read / Experience}}
+- **Lighting Strategy**:
+  - **Primary Polarity ({{Dark / Light}})**: {{Surface materiality, neutral ramp depth, and focal hierarchy}}
+  - **Paired Polarity ({{Light / Dark / Single-theme note}})**: {{Independent surface contrast & tonal calibration — never mechanical color inversion}}
 
-## 2. 材质、光影与视觉噪音红线
-- **空间层级手法**：{{明度台阶、1px 轻分隔、接触阴影或同心圆角规则}}
-- **绝对禁止的视觉噪音**：
-  - 严禁大面积廉价毛玻璃与彩色霓虹外发光；
-  - 严禁多层套娃边框盒（同模块可见边框预算 ≤ 1 层，用留白节奏与 1px 轻线替代包框）；
-  - 严禁无意义的 AI 渐变装饰、圆角盒单边竖条、Emoji 充当专业界面图标；
-  - {{项目专属补充红线}}
+## 2. Materiality, Depth & Visual Noise Bans
+- **Layering Technique**: {{Luminance steps, crisp hairline dividers, contact shadows, concentric radii}}
+- **Strictly Banned Noise**:
+  - No gratuitous frosted-glass blur slabs or neon outer glows;
+  - No nested bordered boxes (visible border budget at most 1 layer per module; prefer negative space and hairline separators);
+  - No decorative rainbow gradients, single-side vertical accent bars on rounded cards, or emojis replacing UI iconography;
+  - {{Project-specific aesthetic bans}}
 
-## 3. 色彩克制与信号语法
-- **中性色占比**：整屏 90%+ 保持精密中性色阶，仅保留 2–3 个语义明确的克制信号色：
-  - **主焦点信号色**：{{颜色意象}} → 仅用于唯一焦点锁、选中态、核心交互指向；
-  - **状态就绪信号色**：{{颜色意象}} → 用于完成/同步/正常数据表达；
-  - **警示信号色**：{{颜色意象}} → 仅用于破坏性动作、明确报错或关键指针。
-- **CTA 层级预算**：单屏最多 1 个高辨识终极主操作按钮，其余操作克制退让。
+## 3. Color Restraint & Semantic Signals
+- **Neutral Dominance**: Maintain 90%+ calibrated neutral surfaces, reserving 2–3 restrained semantic accents:
+  - **Primary Focus Accent**: {{Color metaphor}} -> sole focal lock, active selection, primary action;
+  - **Ready / Sync Accent**: {{Color metaphor}} -> completion, healthy state, live sync feedback;
+  - **Caution / Destructive Accent**: {{Color metaphor}} -> destructive actions, actionable error states, critical alerts.
+- **CTA Hierarchy Budget**: At most one unmistakable primary action per screen; keep secondary actions visually subordinate.
 
-## 4. 排印、空间与动效品味
-- **排印体系**：清晰稳定的字号阶梯、舒适行高与阅读行宽；金额/计数/指标/时间戳严格等宽对齐数字，普通正文标签严禁滥用等宽字或全大写。
-- **浏览器隐藏表面**：细滚动条、输入光标、文本选区与键盘焦环与整体视觉世界完全统一。
-- **动效气质**：{{进慢出快精密快门 / 克制自然缓出}}，全面尊重减动效偏好。
+## 4. Typography, Rhythm & Browser Surfaces
+- **Type Scale**: Clear size/weight hierarchy, comfortable line height and measure; enforce tabular numerals for metrics, counts, currencies, and timestamps; never abuse monospace or all-caps on ordinary labels.
+- **Native Surfaces**: Custom thin scrollbars, text caret, selection highlight, and keyboard focus rings match the surface polarity.
+- **Motion Character**: {{Crisp fast-shutter ease-out / restrained natural easing}}, honoring reduced-motion preferences everywhere.
 
-## 5. 品格标杆与用户语言底线
-- **世界一流品格标杆**（取神韵与工艺完成度，不机械照搬骨架）：{{2–4 个真实行业顶级产品}}
-- **用户直觉底线**：面向真实终端用户——零系统绝对路径、零内部字段/工具 ID/枚举原文泄露、报错必带可执行恢复引导。
-- **多端/壳层边界**：{{各端原生体验定位与不可破坏外框边界}}
+## 5. Craft Benchmarks & User-First Copy
+- **Category Benchmarks** (match craft cohesion, not layout skeleton): {{2–4 top-tier commercial products}}
+- **End-User Copy Floor**: Speak strictly in user domain language — zero system paths, raw identifiers, or internal enum strings; every error pairs with an actionable recovery control.
+- **Shell Boundaries**: {{Host ergonomics and non-negotiable outer frame constraints}}

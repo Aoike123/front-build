@@ -1,17 +1,17 @@
-# 增量规格变更（Spec Delta）
+# Spec Delta
 
-> **双轨隔离铁律（OpenSpec 融合内核）**：
-> - **生产侧（立项 → 改码 → 归档）**：只沉淀高信噪比的有效增量（ADDED / MODIFIED / REMOVED / INVARIANT），阶段 4 验收通过后自动合并回写进唯一活规格 `baseline/spec.md` 并清空中间过程噪声；
-> - **评审侧（P1 / P2-Phase1 冷启动盲审）**：**严禁将本文件、proposal、tasks、历史轮次或目标分喂给盲审评委**，避免“努力叙事”污染客观评分！
+> **Dual-Track Isolation**:
+> - **Forward Track**: Record high-signal deltas (`ADDED` / `MODIFIED` / `REMOVED` / `INVARIANT`); merged into `baseline/spec.md` upon Stage 4 pass.
+> - **Blind Audit Track**: NEVER feed this file, `proposal.md`, `tasks.md`, round history, or target thresholds to cold-start blind panels (`P1` / `P2-Phase1`).
 
-## ADDED（新增体验与界面能力）
-- [ ] `SPEC-A1`: {{清晰可验证的用户可见行为与状态}}
+## ADDED
+- [ ] `SPEC-A1`: {{Verifiable user-facing capability or state}}
 
-## MODIFIED（既有表面精修与修正）
-- [ ] `SPEC-M1`: {{明确修改前痛点 → 修改后达标态，含跨端/双主题/多画幅要求}}
+## MODIFIED
+- [ ] `SPEC-M1`: {{Current pain point -> target verified state across shells/themes/viewports}}
 
-## REMOVED（显式废弃/收敛项）
-- [ ] `SPEC-R1`: {{消除重复控件、机翻文案、无效占位等}}
+## REMOVED
+- [ ] `SPEC-R1`: {{Deprecated controls, machine-translated copy, or dead placeholders}}
 
-## INVARIANT（不可破坏红线）
-- `INV-1`: {{外部宿主结构、路由/API 协议、数据落盘格式与开局脏文件完好无损}}
+## INVARIANT
+- `INV-1`: {{Preserved host shell structure, route/API contracts, persistence formats, and pre-existing dirty files}}
