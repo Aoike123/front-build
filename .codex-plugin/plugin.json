@@ -1,7 +1,7 @@
 {
   "name": "front-build",
   "version": "1.0.1",
-  "description": "Single-entry commercial-grade frontend UI/UX building, style riveting, isolated fixture capture, cold-start multi-panel blind auditing, and OpenSpec-fused baseline archiving.",
+  "description": "Single-entry commercial-grade frontend UI/UX building with fast mode routing (audit/polish/new/resume/spot/anchor), style riveting, tiered dual-lane fixture capture, cold-start blind auditing, and OpenSpec-fused baseline archiving.",
   "author": {
     "name": "Aoike123",
     "url": "https://github.com/Aoike123"
@@ -20,7 +20,7 @@
   "interface": {
     "displayName": "Front Build",
     "shortDescription": "Style-riveted frontend craft & cold-start blind audit pipeline",
-    "longDescription": "Single-entry frontend engineering & visual polish bundle combining upfront style riveting (impeccable + ui-ux-pro-max), OpenSpec living-spec deltas, isolated frontend fixtures, zero-context cold-start blind audits, and a pure Python 3 stdlib deterministic scoring/diff/report engine.",
+    "longDescription": "Single-entry frontend engineering & visual polish bundle combining fast suffix mode routing (audit/polish/new/resume/spot/anchor), upfront style riveting (impeccable + ui-ux-pro-max), OpenSpec living-spec deltas, Tier 0/1/2 dual-lane fixtures with closed-loop incremental pruning, zero-context cold-start blind audits, and a pure Python 3 stdlib deterministic scoring/diff/report engine.",
     "developerName": "Aoike123",
     "category": "Development",
     "capabilities": [
