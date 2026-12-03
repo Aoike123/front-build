@@ -13,6 +13,7 @@ Every modal, drawer, popover, context menu, dropdown, lightbox, and secondary su
 
 ## Accessibility & Semantics Baseline (via loaded rubrics)
 - Verify keyboard reachability, visible `:focus-visible`, ARIA roles/names/expanded/controls attributes, form error linkage, hit target sizes, and `state-machine` branch completeness.
+- When `lifecycle.json` includes `axe_violations` (`axe_available: true` from `@axe-core/playwright`), map `critical` violations to P0/P1 and `serious` violations to P1 alongside the 6-stage lifecycle checks.
 
 ## P0 One-Vote Veto Rules
 Flag **P0** immediately for: cannot open or occluded (`elementFromPoint` miss), cannot close via `×`/`Esc`/expected outside-click, accidental close on drag-out, `Esc` leaking across overlay stack, or stuck invisible scrim blocking input.

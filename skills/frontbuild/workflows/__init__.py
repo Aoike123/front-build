@@ -133,22 +133,42 @@ async def run_tasks(runtime, raw, tasks):
     return [value for value, _ in outcomes]
 
 
+async def _run_single_command(runtime, command, root):
+    result = await runtime["call_tool"]("run_command", CommandLine=command, Cwd=str(root),
+                                        WaitMsBeforeAsync=10000)
+    background = re.search(r"(?im)^(?:Background )?Command ID:\s*([\w-]+)", str(result))
+    while True:
+        # Ignore terminal output when interpreting the tool's status envelope.
+        status = re.split(r"(?im)^(?:Output(?: snapshot)?|Stdout|Stderr):", str(result))[0]
+        code = re.search(r"(?:exit code|exited with code)[:\s]+(-?\d+)", status, re.I)
+        if code and int(code.group(1)) == 0:
+            break
+        if code or re.search(r"\b(?:failed|error|cancell?ed)\b", status, re.I):
+            raise RuntimeError("Command failed: %s\n%s" % (command, result))
+        if re.search(r"completed successfully|\bstatus:\s*(?:done|success)\b", status, re.I):
+            break
+        if not background or not re.search(r"command id:|running|pending|in.progress", status, re.I):
+            raise RuntimeError("Unrecognized command result: " + str(result))
+        result = await runtime["call_tool"]("command_status", CommandId=background.group(1),
+                                            WaitDurationSeconds=10, OutputCharacterCount=2000)
+
+
 async def run_commands(runtime, commands, root):
     for command in commands:
-        result = await runtime["call_tool"]("run_command", CommandLine=command, Cwd=str(root),
-                                            WaitMsBeforeAsync=10000)
-        background = re.search(r"(?im)^(?:Background )?Command ID:\s*([\w-]+)", str(result))
-        while True:
-            # Ignore terminal output when interpreting the tool's status envelope.
-            status = re.split(r"(?im)^(?:Output(?: snapshot)?|Stdout|Stderr):", str(result))[0]
-            code = re.search(r"(?:exit code|exited with code)[:\s]+(-?\d+)", status, re.I)
-            if code and int(code.group(1)) == 0:
-                break
-            if code or re.search(r"\b(?:failed|error|cancell?ed)\b", status, re.I):
-                raise RuntimeError("Command failed: %s\n%s" % (command, result))
-            if re.search(r"completed successfully|\bstatus:\s*(?:done|success)\b", status, re.I):
-                break
-            if not background or not re.search(r"command id:|running|pending|in.progress", status, re.I):
-                raise RuntimeError("Unrecognized command result: " + str(result))
-            result = await runtime["call_tool"]("command_status", CommandId=background.group(1),
-                                                WaitDurationSeconds=10, OutputCharacterCount=2000)
+        await _run_single_command(runtime, command, root)
+
+
+async def run_command_lanes(runtime, parallel_cmds, serial_cmds, root):
+    """Run independent Lane A commands concurrently, then exclusive Lane B commands sequentially."""
+    if parallel_cmds:
+        async def _attempt(cmd):
+            try:
+                await _run_single_command(runtime, cmd, root)
+                return None
+            except Exception as exc:
+                return "%s: %s" % (cmd, exc)
+        errors = [err for err in await runtime["parallel"](parallel_cmds, _attempt) if err]
+        if errors:
+            raise RuntimeError("\n".join(errors))
+    if serial_cmds:
+        await run_commands(runtime, serial_cmds, root)

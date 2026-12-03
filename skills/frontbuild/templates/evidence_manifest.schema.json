@@ -1,13 +1,24 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Frontbuild Unified Evidence Manifest",
-  "description": "Minimal contract emitted by isolated frontbuild fixtures or thin legacy adapters so existing project Playwright scripts plug into frontbuild with zero rewrite.",
+  "title": "Frontbuild Unified Evidence Manifest v2.0",
+  "description": "Contract emitted by frontbuild tiered fixtures (Tier 0/1/2) or thin adapters.",
   "type": "object",
-  "required": ["schema_version", "generated_at", "screens"],
+  "required": ["schema_version", "generated_at", "tier", "screens"],
   "properties": {
-    "schema_version": { "type": "string", "const": "1.0" },
+    "schema_version": { "type": "string", "const": "2.0" },
     "generated_at": { "type": "string" },
+    "tier": { "type": "string", "enum": ["tier0", "tier1", "tier2", "legacy"] },
     "adapter": { "type": "string" },
+    "lane_metrics": {
+      "type": "object",
+      "properties": {
+        "capture_ms": { "type": "number", "minimum": 0 },
+        "concurrency": { "type": "integer", "minimum": 1 },
+        "retried_screens": { "type": "integer", "minimum": 0 },
+        "failed_screens": { "type": "integer", "minimum": 0 },
+        "carried_forward_screens": { "type": "integer", "minimum": 0 }
+      }
+    },
     "screens": {
       "type": "array",
       "items": {
@@ -23,6 +34,8 @@
           "viewport": { "type": "string", "description": "WxH string such as 1440x900 or 1280x720." },
           "profile": { "type": "string", "enum": ["A", "B"], "default": "A" },
           "ready_selector": { "type": "string" },
+          "source_paths": { "type": "array", "items": { "type": "string" } },
+          "carried_forward": { "type": "boolean" },
           "sanity": {
             "type": "object",
             "properties": {
@@ -33,6 +46,8 @@
               "failed_assets": { "type": "integer", "minimum": 0 },
               "horizontal_overflow": { "type": "boolean" },
               "leaked_tokens": { "type": "array", "items": { "type": "string" } },
+              "capture_error": { "type": "string" },
+              "retries": { "type": "integer", "minimum": 0 },
               "notes": { "type": "string" }
             }
           },
@@ -45,6 +60,7 @@
     "lifecycle_report": { "type": ["string", "null"], "description": "Path to isolated lifecycle.json when P3 is enabled." },
     "motion_report": { "type": ["string", "null"], "description": "Path to isolated motion.json when P4 is enabled." },
     "filmstrips": { "type": "array", "items": { "type": "string" } },
-    "flows_report": { "type": ["string", "null"], "description": "Path to isolated flows.json when P5 is enabled." }
+    "flows_report": { "type": ["string", "null"], "description": "Path to isolated flows.json when P5 is enabled." },
+    "flow_shots": { "type": "array", "items": { "type": "string" } }
   }
 }

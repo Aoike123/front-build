@@ -7,13 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from engine import load_manifest, read_json, write_text
+from engine import load_manifest, merge_pruned_manifest, read_json, write_text
 from engine.anchor_lint import lint_style_anchor, sanitize_facts_for_blind_p1
 from engine.pixel_diff import compare_rounds, diff_png_pair
 from engine.report_gen import generate_round_report, generate_spot_verify_report
 from engine.scoring import build_semantic_slices, compute_round_score
-from engine.spec_baseline import (archive_change_to_baseline, import_legacy_baseline,
-                                  init_project_profile, verify_dirty_protection)
+from engine.spec_baseline import (archive_change_to_baseline, detect_project_tier,
+                                  import_legacy_baseline, init_project_profile,
+                                  verify_dirty_protection)
 
 
 def data(value):
@@ -31,9 +32,16 @@ def main(argv=None):
         for name in names.split():
             cmd.add_argument("--" + name, type=data, help="JSON file or inline JSON")
 
+    cmd = command("detect-tier", "Scan target project complexity and test runner capabilities")
+    cmd.add_argument("project_root")
     cmd = command("init-profile", "Capture the dirty baseline and configure project gates")
     cmd.add_argument("project_root")
-    options(cmd, "fast-gate-cmds final-gate-cmds redlines shared-globs fixtures")
+    cmd.add_argument("--fixture-tier", default="tier2", choices=("tier0", "tier1", "tier2"))
+    options(cmd, "fast-gate-cmds final-gate-cmds redlines shared-globs fixture-lanes")
+    cmd = command("merge-manifest", "Merge partial incremental capture with carried-forward baseline")
+    cmd.add_argument("previous", type=load_manifest)
+    cmd.add_argument("partial", type=load_manifest)
+    options(cmd, "pruned-screens pruned-panels")
     cmd = command("anchor-lint", "Check an aesthetic charter for implementation and scoring leaks")
     cmd.add_argument("path", type=Path)
     cmd = command("sanitize-facts", "Produce objective facts for blind visual reviewers")
@@ -84,6 +92,12 @@ def main(argv=None):
         if name == "anchor-lint":
             path = args["path"]
             result = lint_style_anchor(path.read_text(encoding="utf-8-sig"), str(path))
+        elif name == "detect-tier":
+            result = detect_project_tier(args["project_root"])
+        elif name == "merge-manifest":
+            result = merge_pruned_manifest(
+                args["previous"], args["partial"], args["pruned_screens"], args["pruned_panels"]
+            )
         elif name == "init-profile":
             for key in ("fast_gate_cmds", "final_gate_cmds", "redlines"):
                 args[key] = args[key] or []

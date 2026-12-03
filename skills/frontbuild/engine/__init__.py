@@ -1,5 +1,6 @@
 """Deterministic evidence and scoring tools for frontbuild."""
 
+import copy
 import json
 import os
 import shutil
@@ -51,7 +52,8 @@ def load_manifest(path):
     if len(set(ids)) != len(ids) or not all(ids):
         raise ValueError("Screen IDs must be nonempty and unique")
     for screen in data["screens"]:
-        screen["path"] = str((path.parent / screen["path"]).resolve())
+        if screen["path"]:
+            screen["path"] = str((path.parent / screen["path"]).resolve())
     for key in ("lifecycle_report", "motion_report", "flows_report"):
         if data.get(key):
             data[key] = str((path.parent / data[key]).resolve())
@@ -68,6 +70,62 @@ def load_manifest(path):
         if shots:
             data["flow_shots"] = list(dict.fromkeys(shots))
     return data
+
+
+_PRUNED_PANEL_KEYS = {
+    "P3": ("lifecycle_report",),
+    "P4": ("motion_report", "filmstrips"),
+    "P5": ("flows_report", "flow_shots"),
+}
+
+
+def merge_pruned_manifest(previous_manifest, partial_manifest, pruned_screens=None, pruned_panels=None):
+    """Merge an incremental partial manifest with carried-forward screens and pruned probes."""
+    pruned_set = set(pruned_screens or [])
+    pruned_panel_set = set(pruned_panels or [])
+    partial_by_id = {s["screen_id"]: dict(copy.deepcopy(s), carried_forward=False) for s in partial_manifest.get("screens", [])}
+    prev_by_id = {s["screen_id"]: copy.deepcopy(s) for s in previous_manifest.get("screens", [])}
+
+    merged_screens = []
+    seen = set()
+    for prev_screen in previous_manifest.get("screens", []):
+        sid = prev_screen["screen_id"]
+        if sid in partial_by_id:
+            merged_screens.append(partial_by_id[sid])
+            seen.add(sid)
+        elif sid in pruned_set:
+            carried = copy.deepcopy(prev_by_id[sid])
+            carried["carried_forward"] = True
+            merged_screens.append(carried)
+            seen.add(sid)
+    for partial_screen in partial_manifest.get("screens", []):
+        sid = partial_screen["screen_id"]
+        if sid not in seen:
+            merged_screens.append(partial_by_id[sid])
+            seen.add(sid)
+
+    merged = copy.deepcopy(partial_manifest)
+    merged["schema_version"] = "2.0"
+    merged.setdefault("tier", previous_manifest.get("tier", "tier2"))
+    merged["screens"] = merged_screens
+
+    for panel in pruned_panel_set:
+        keys = _PRUNED_PANEL_KEYS.get(panel, ())
+        if not keys:
+            continue
+        primary = keys[0]
+        if not merged.get(primary) and previous_manifest.get(primary):
+            for key in keys:
+                if key in previous_manifest and previous_manifest[key] is not None:
+                    merged[key] = copy.deepcopy(previous_manifest[key])
+
+    metrics = dict(merged.get("lane_metrics") or {})
+    metrics["carried_forward_screens"] = sum(1 for s in merged_screens if s.get("carried_forward"))
+    merged["lane_metrics"] = metrics
+
+    schema = read_json(Path(__file__).resolve().parents[1] / "templates/evidence_manifest.schema.json")
+    validate(merged, schema)
+    return merged
 
 
 def _map_png_refs(value, transform):

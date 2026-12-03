@@ -1,7 +1,7 @@
 ---
 name: frontbuild
 description: >-
-  End-to-end commercial-grade frontend UI/UX building, style anchoring, isolated fixture capture,
+  End-to-end commercial-grade frontend UI/UX building, style anchoring, tiered dual-lane fixture capture,
   cold-start multi-panel blind auditing, and clean spec-archived delivery. Use whenever the user
   wants to design, redesign, polish, visually audit, or iteratively push any frontend UI to
   commercial flagship quality (e.g. >= 9.50) without bloated skill flooding or score inflation.
@@ -21,11 +21,12 @@ description: >-
 
 ## 阶段 1：仓库快扫 & 简洁对齐（2–3 轮收完，已知项跳过）
 
-1. **自动快扫目标仓库**：识别框架/包管理器/构建命令、是否存在 `.frontbuild/baseline/`、`DESIGN.md`、`PRODUCT.md`、`style_anchor.md` 或既有 Playwright 夹具。
-2. **保护既有工作区**：运行 `python "<SKILL_DIR>/engine/cli.py" init-profile ...` 自动落盘 `project_profile.json` 并抓取**开局 `git status --porcelain` 脏文件快照**（全程禁碰会话前无关改动）。
+1. **自动快扫与复杂度定档**：
+   - 运行 `python "<SKILL_DIR>/engine/cli.py" detect-tier "<project_root>"` 识别框架/包管理器/原生测试底座（Playwright Test / Storybook / Vitest Browser）与推荐夹具档位（`tier0` / `tier1` / `tier2`），并检查是否存在 `.frontbuild/baseline/`、`DESIGN.md`、`PRODUCT.md`、`style_anchor.md` 或既有截图脚本。
+2. **保护既有工作区**：运行 `python "<SKILL_DIR>/engine/cli.py" init-profile "<project_root>" --fixture-tier <tier0|tier1|tier2> ...` 落盘 `project_profile.json`（含 `fixture_lanes`）并抓取**开局 `git status --porcelain` 脏文件快照**（全程禁碰会话前无关改动）。
    - 若承接既有历史资产（如旧版评审基线与截图目录），直接执行 `python "<SKILL_DIR>/engine/cli.py" import-legacy ...` 一键迁移入 `.frontbuild/baseline/`。
 3. **简洁对齐 3 组问题**（已知项直接跳过，绝不拷问目录白名单）：
-   - **基准与范围**：衔接已有基准 / 导入历史资产 / 全新建锚？覆盖端、页面、主题（暗/亮/双）、多画幅视口、本次新增诉求与不可破坏红线？
+   - **基准与范围**：衔接已有基准 / 导入历史资产 / 全新建锚？覆盖端、页面、主题（暗/亮/双）、多画幅视口、本次新增诉求与不可破坏红线？确认夹具档位（`Tier 0` / `Tier 1` / `Tier 2`）。
    - **盲审席位（选几做几，绝不默认全拉满）**：默认推荐「经典双盲 `P1 视觉美学 + P2 微件找茬`」，按需叠加 `P3 交互生命周期与无障碍`、`P4 三层动效与减动效`、`P5 真实任务可用性`。
    - **停线与节奏**：总均分 vs 全屏逐屏达标（+ `0 P0`）、轮数上限（1 轮纯审 / `N` 轮 / 无上限带 2 轮平台熔断）、每轮出图是否停顿抽检、收官是否自动清理并按授权分批本地提交。
 4. **规划边界（Plan-before-Apply）**：按 `templates/proposal.template.md` 与 `templates/spec_delta.template.md` 输出 **≤ 12 行《变更提案 & 增量规格》**，待用户确认后进入下一步。
@@ -48,15 +49,20 @@ description: >-
 
 ---
 
-## 阶段 2：按勾选制作互相隔离的前端夹具 & 拆波次任务单
+## 阶段 2：复杂度分层夹具 & 双泳道并发策略
 
-**选几个席位做几个夹具，未选席位零文件、零运行**：
-- 若项目已有成熟采录脚本：禁止推倒重写，直接参考 [legacy_adapter.template.mjs](./templates/fixtures/legacy_adapter.template.mjs) 输出符合 [evidence_manifest.schema.json](./templates/evidence_manifest.schema.json) 的清单即可零重写挂接。
-- 若需新建夹具：按已选席位从 `templates/fixtures/` 独立生成：
-  - 选 `P1 / P2` → `static_capture`（纯前端预览壳/Mock + 5 项硬门禁：`fonts.ready`、零 `pageerror`/404、零裂图、状态到位选择器断言、50ms DOM 溢出与协议词泄露快探 + Windows 端口进程清理）；
-  - 选 `P3` → `lifecycle_probe`（独立输出 `lifecycle.json`）；
-  - 选 `P4` → `motion_probe`（独立输出 `motion.json` + 5 帧序列 + `RM-*` 减动效扫描）；
-  - 选 `P5` → `flows_probe`（隔离本地 Mock 网关，独立输出 `flows.json`）。
+**按复杂度分三档落地，并严格遵守“选几席位做几项，未选席位零运行”**：
+
+| 档位 | 适用场景 | 夹具方案 |
+| :--- | :--- | :--- |
+| **Tier 0** | 静态页 / 原型（≤ 6 屏） | 直接复用已运行 dev server + 单文件快拍或 `impeccable shot`，输出 `evidence_manifest.json`（v2.0）。 |
+| **Tier 1** | 已有 `@playwright/test` / Storybook / Vitest Browser | 挂载 [playwright_adapter.template.mjs](./templates/fixtures/playwright_adapter.template.mjs)（`frontbuildScreenshot` + `FrontbuildManifestReporter`）或 [legacy_adapter.template.mjs](./templates/fixtures/legacy_adapter.template.mjs)，复用原生 `webServer`、`workers`、`retries` 与 Mock 资产。 |
+| **Tier 2** | 无现成测试底座的中大型 SPA | 复制 [_shared_harness.template.mjs](./templates/fixtures/_shared_harness.template.mjs) 与 [run_fixtures.template.mjs](./templates/fixtures/run_fixtures.template.mjs) + 已选席位探针（`static_capture` / `lifecycle_probe` / `motion_probe` / `flows_probe`），单次拉起共享预览服务按双泳道调度。 |
+
+- **双泳道并发与隔离铁律**：
+  - **Lane A（有界并发池 `concurrency ≤ 4`）**：`static_capture`（P1/P2）+ `lifecycle_probe`（P3，自动探测 `@axe-core/playwright`）+ `flows_probe`（P5），**每屏/每探针独占独立 `BrowserContext` 并及时关闭**，单屏失败自动重试 1 次并结构化写入 `sanity.capture_error`。
+  - **Lane B（独占串行泳道 `concurrency = 1`）**：`motion_probe`（P4）**必须等 Lane A 全关闭后再独占 CPU 运行**，采 `rAF` + **LoAF** + `document.getAnimations()` 全量非合成属性扫描 + WAAPI 定点 5 帧截屏。
+  - **Mock 与稳定性选型**：鉴权复用 `storageState`，复杂读页用 `harPath`（`routeFromHAR`），动态交互用 MSW/`page.route()`，时钟用 `fixedTime`（`page.clock.install`）；**严禁跨用例共享 Context、严禁 `waitUntil: 'networkidle'`、严禁无界 `Promise.all`、严禁把 P4 混入并发截图池**。
 - 若第 1 轮已给出明确路线图（先改后审），按 `templates/tasks.template.md` 拆出两拍互斥文件清单写入 `changes/<id>/tasks.md`。
 
 ---
@@ -65,13 +71,13 @@ description: >-
 
 - **第 1 轮自动分流**：用户给了明确路线图 → 先改一轮再盲审；未给路线图 → 先采录盲审出基线报告，再按迭代路径开改。
 - **两拍零冲突并发改码**：通过 `run_workflow` 运行 [fix_wave.py](./workflows/fix_wave.py)（Wave A 共享底座单路改 → Wave B 业务页按严格互斥白名单并发改 → `verify-dirty` 校验零越界且未碰开局脏文件 → **仅跑 Fast Gate**）。
-- **像素 Diff 快筛 + 两拍盲审 + 标准三段报告**：通过 `run_workflow` 运行 [audit_round.py](./workflows/audit_round.py)：
-  1. 只跑已选且未剪枝的隔离夹具；
-  2. 纯 stdlib `pixel_diff.py` 秒检跨轮像素变化（自动标红“意外波及回归”与“改动未生效”；改动触及共享层自动取消剪枝）；
-  3. **Beat 1**：`P2-Phase1`（`type_name="research"` 只读沙箱纯看图出像素缺陷）+ 已选 `P3`/`P4`/`P5`（每路包容错重试 + Checkpoint 落盘防 `parallel()` 连坐取消）；
-  4. **脱敏喂料**：`anchor_lint.sanitize_facts_for_blind_p1` 剔除一切源码路径、历史分与目标分；
-  5. **Beat 2**：并行 `P2-Phase2`（读源码标 `file:line` 并区分 `product` vs `fixture` 根因）+ **语义成组切片 `P1`**（8–12 张/片，同业务域跨端+深浅强绑定，只读沙箱）+ 跨片校准；
-  6. **确定性算分与出报**：`scoring.py` 两层算分（Profile A/B 动态归一化、P0/P1 硬封顶、深浅/分宿主对称预警、2 轮平台熔断）→ `report_gen.py` 自动复制精选实机图到当前对话 Artifact 目录并生成固定三段图文文档（**一、参考基准含实际加载 Rubric 文件与行数 / 二、量化评分与 `carousel` 实机图 / 三、下轮可执行零冲突改造路径**）。
+- **双泳道采录 + 闭环增量剪枝 + 两拍盲审**：通过 `run_workflow` 运行 [audit_round.py](./workflows/audit_round.py)：
+  1. `r ≥ 2` 自动读取上轮 `pruning_plan.json` 与 `verdict_cache.json`（若改动触及 `shared_globs` 或 `style_anchor.md` 变更则强制取消剪枝）：自动注入 `--only <retained_screens>` 与 `--skip-panels <pruned_panels>`，并由 `run_command_lanes` 分 Lane A 并行 / Lane B 串行采录；
+  2. 通过 `merge_pruned_manifest` 将未变干净屏 Carry-Forward 合并进当轮 `evidence_manifest.json`，并由多线程 `pixel_diff.py`（含字节相等快路径）秒检跨轮像素变化；
+  3. **Beat 1**：仅对未命中缓存的屏幕切片跑 `P2-Phase1`（`type_name="research"` 只读沙箱纯看图出像素缺陷）+ 未剪枝的 `P3`/`P4`/`P5`（Checkpoint 落盘防连坐）；
+  4. **脱敏喂料**：`anchor_lint.sanitize_facts_for_blind_p1` 剔除一切源码路径、历史分与目标分（`source_paths`/`carried_forward`/`lane_metrics` 绝不进盲审）；
+  5. **Beat 2**：并行 `P2-Phase2`（读源码标 `file:line` 并区分 `product` vs `fixture` vs `false_positive`）+ **语义成组切片 `P1`**（8–12 张/片，只读沙箱）+ 跨片校准；
+  6. **确定性算分与出报**：合并 Carry-Forward 缓存与本轮裁决后交 `scoring.py` 算分、落盘下轮 `pruning_plan.json` 与 `verdict_cache.json` → `report_gen.py` 输出三段图文报告。
 - **Spot-Verify 定点复拍快车道**：收官前只剩少量明确 P0/P1 时，修完后可直接调用 [spot_verify.py](./workflows/spot_verify.py) 仅复拍受影响屏并生成 Before/After 实机对比图卡，经用户肉眼签收后直通阶段 4。
 
 ---

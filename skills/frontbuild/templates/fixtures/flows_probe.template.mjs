@@ -1,28 +1,45 @@
 /**
  * frontbuild Isolated Fixture Blueprint 4/4: Zero-Config E2E Task Usability Probe (P5 ONLY)
  *
- * Isolation Rules:
- * - Created & executed ONLY when Panel 5 is selected.
- * - Uses Playwright route interception / local isolated mock gateway — NEVER couples to real backend!
- * - Outputs ONLY `flows.json` + key step screenshots.
+ * Architecture:
+ * - Bounded concurrency (`runPool`) with STRICT per-flow isolated BrowserContext (zero route/storage bleed).
+ * - Supports Playwright `page.route()` / `harPath` / `storageState` — NEVER couples to real backend!
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  createIsolatedContext,
+  defaultConcurrency,
+  isDirectRun,
+  parseCommonArgs,
+  runPool,
+  waitForPageReady,
+  withPreviewServer,
+} from './_shared_harness.mjs';
 
 export const FLOW_SPECS = [
   {
     flow_id: 'F1-primary-user-flow',
     name: 'Clean-state primary task -> live draft validation -> save -> status sync',
     urlPath: '/',
+    readySelector: 'main',
+    harPath: '',
     mapped_screens: ['01-home-dark-1440x900'],
     async execute(page, stepShot) {
-      // Example isolated mock gateway (decoupled from real backend)
       await page.route('**/api/example/validate', async (route) => {
-        const body = route.request().postDataJSON?.() || {};
+        const body = route.request().postDataJSON ? route.request().postDataJSON() || {} : {};
         if (!body.value) {
-          return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: '缺少必填项' }) });
+          return route.fulfill({
+            status: 400,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: '缺少必填项' }),
+          });
         }
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, items: ['option-a', 'option-b'] }) });
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, items: ['option-a', 'option-b'] }),
+        });
       });
 
       await stepShot('01-initial');
@@ -31,46 +48,81 @@ export const FLOW_SPECS = [
   },
 ];
 
-async function main() {
-  const outDirIdx = process.argv.indexOf('--out-dir');
-  const outDir = path.resolve(outDirIdx > -1 ? process.argv[outDirIdx + 1] : '.frontbuild/flows');
-  const urlIdx = process.argv.indexOf('--base-url');
-  const baseUrl = urlIdx > -1 ? process.argv[urlIdx + 1] : 'http://127.0.0.1:4173';
-  const { chromium } = await import('playwright');
-  fs.mkdirSync(path.join(outDir, 'shots'), { recursive: true });
-
-  const browser = await chromium.launch();
-  const flows = [];
+async function runSingleFlow(browser, baseUrl, outDir, spec, storageState) {
+  const { context, page } = await createIsolatedContext(browser, spec, { storageState });
+  const shots = [];
+  const stepShot = async (label) => {
+    const sp = path.join(outDir, 'shots', `${spec.flow_id}-${label}.png`);
+    await page.screenshot({ path: sp });
+    shots.push(sp);
+  };
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
-    for (const spec of FLOW_SPECS) {
-      const shots = [];
-      const stepShot = async (label) => {
-        const sp = path.join(outDir, 'shots', `${spec.flow_id}-${label}.png`);
-        await page.screenshot({ path: sp });
-        shots.push(sp);
-      };
-      try {
-        await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'networkidle' });
-        const res = await spec.execute(page, stepShot);
-        flows.push({ flow_id: spec.flow_id, name: spec.name, mapped_screens: spec.mapped_screens, shots, ...res });
-      } catch (err) {
-        await stepShot('error').catch(() => {});
-        flows.push({ flow_id: spec.flow_id, name: spec.name, mapped_screens: spec.mapped_screens, shots, status: 'BLOCKER', notes: String(err) });
-      }
+    if (typeof spec.setupRoutes === 'function') {
+      await spec.setupRoutes(context, page);
     }
-    await context.close();
+    await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
+    await waitForPageReady(page, { readySelector: spec.readySelector });
+    const res = await spec.execute(page, stepShot);
+    return { flow_id: spec.flow_id, name: spec.name, mapped_screens: spec.mapped_screens, shots, ...res };
+  } catch (err) {
+    await stepShot('error').catch(() => {});
+    return { flow_id: spec.flow_id, name: spec.name, mapped_screens: spec.mapped_screens, shots, status: 'BLOCKER', notes: String(err) };
   } finally {
-    await browser.close();
+    await context.close();
   }
-
-  const outJson = path.join(outDir, 'flows.json');
-  fs.writeFileSync(outJson, JSON.stringify({ generated_at: new Date().toISOString(), flows }, null, 2), 'utf8');
-  console.log(`Flows probe complete -> ${outJson}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+export async function runFlowProbes({
+  browser,
+  baseUrl,
+  outDir = path.resolve('.frontbuild/flows'),
+  flows: flowSpecs = FLOW_SPECS,
+  concurrency = defaultConcurrency(),
+  storageState = '',
+}) {
+  fs.mkdirSync(path.join(outDir, 'shots'), { recursive: true });
+  const flows = await runPool(flowSpecs, concurrency, (spec) =>
+    runSingleFlow(browser, baseUrl, outDir, spec, storageState),
+  );
+  const flowShots = flows.reduce((acc, f) => acc.concat(f.shots || []), []);
+  const outJson = path.join(outDir, 'flows.json');
+  fs.writeFileSync(
+    outJson,
+    JSON.stringify(
+      { generated_at: new Date().toISOString(), concurrency: Math.max(1, Number(concurrency) || 1), flows },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  return { outPath: outJson, flows, flow_shots: flowShots };
+}
+
+async function main() {
+  const opts = parseCommonArgs(process.argv.slice(2));
+  const outDir = opts.outDir || path.resolve('.frontbuild/flows');
+  const { chromium } = await import('playwright');
+
+  await withPreviewServer({ baseUrl: opts.baseUrl }, async (baseUrl) => {
+    const browser = await chromium.launch();
+    try {
+      const res = await runFlowProbes({
+        browser,
+        baseUrl,
+        outDir,
+        concurrency: opts.concurrency,
+        storageState: opts.storageState,
+      });
+      console.log(`Flows probe complete -> ${res.outPath}`);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+if (isDirectRun(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

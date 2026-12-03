@@ -61,14 +61,16 @@ export function buildManifestFromShotDir(shotsDir, outManifestPath, extras = {})
     };
   });
   const payload = {
-    schema_version: '1.0',
+    schema_version: '2.0',
     generated_at: new Date().toISOString(),
+    tier: 'legacy',
     adapter: 'frontbuild-legacy-adapter',
     screens,
     lifecycle_report: extras.lifecycleReport || null,
     motion_report: extras.motionReport || null,
     filmstrips: extras.filmstrips || [],
     flows_report: extras.flowsReport || null,
+    flow_shots: extras.flowShots || [],
   };
   fs.mkdirSync(path.dirname(outManifestPath), { recursive: true });
   fs.writeFileSync(outManifestPath, JSON.stringify(payload, null, 2), 'utf8');

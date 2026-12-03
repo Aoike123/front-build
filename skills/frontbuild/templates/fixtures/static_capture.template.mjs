@@ -1,25 +1,29 @@
 /**
  * frontbuild Isolated Fixture Blueprint 1/4: Static Multi-Viewport Capture (P1 & P2)
  *
- * Isolation Rules:
- * - Standalone executable; NEVER couples to real backend services (use preview shell / local mock).
- * - Built-in 5 Hard Sanity Gates:
- *   1. document.fonts.ready + reduced-motion static freeze
- *   2. Zero uncaught pageerror & zero critical 404/500 asset failures
- *   3. Zero broken images (complete && naturalWidth > 0)
- *   4. Explicit state-ready selector assertion per screen (prevents fake/missing popover shots)
- *   5. 50ms lightweight DOM telemetry (horizontal overflow + leaked developer token regex scan)
- * - Windows-safe ephemeral port allocation + try/finally child process cleanup.
+ * Copy alongside `_shared_harness.mjs` (from `_shared_harness.template.mjs`) during Stage 2.
+ *
+ * Architecture:
+ * - Bounded concurrency pool (`runPool`) with strict per-screen isolated BrowserContext.
+ * - Single-screen retry (`withRetry`) + structured `sanity.capture_error` fallback (never aborts whole batch unless `--fail-fast`).
+ * - Built-in 5 Hard Sanity Gates + optional `harPath` / `storageState` / `fixedTime` / `maskSelectors` / `source_paths`.
  *
  * Usage:
- *   node static_capture.mjs --out-dir .frontbuild/changes/<id>/rounds/r1/shots [--only s01,s02]
+ *   node static_capture.mjs --out-dir .frontbuild/changes/<id>/rounds/r1/shots [--only s01,s02] [--concurrency 4]
  */
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import {
+  createIsolatedContext,
+  defaultConcurrency,
+  isDirectRun,
+  parseCommonArgs,
+  runPool,
+  waitForPageReady,
+  withPreviewServer,
+  withRetry,
+} from './_shared_harness.mjs';
 
-// Replace with project-specific screens during Stage 2
 export const SCREENS = [
   {
     screen_id: '01-home-dark-1440x900',
@@ -30,194 +34,218 @@ export const SCREENS = [
     profile: 'A',
     urlPath: '/?theme=dark',
     readySelector: 'main',
+    waitGoneSelector: '',
+    source_paths: ['src/pages/Home.tsx'],
+    maskSelectors: [],
+    harPath: '',
+    fixedTime: '',
     actions: [],
   },
 ];
 
-const LEAK_PATTERNS = [
+export const LEAK_PATTERNS = [
   /[A-Z]:\\Users\\/i,
   /\/Users\/[a-zA-Z0-9._-]+\//,
   /\b(undefined|NaN|\[object Object\])\b/,
 ];
 
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
+export async function collectDomSanity(page) {
+  return page.evaluate((patterns) => {
+    const imgs = Array.from(document.querySelectorAll('img')).filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
     });
-  });
-}
-
-function killTree(child) {
-  if (!child || child.killed) return;
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/f', '/t'], { stdio: 'ignore' });
-  } else {
-    child.kill('SIGTERM');
-  }
-}
-
-async function waitForHttp(url, timeoutMs = 20000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch {
-      // retry until ready
+    const brokenImages = imgs.filter((img) => !img.complete || img.naturalWidth === 0).length;
+    const horizontalOverflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
+    const text = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 60000);
+    const leaked = [];
+    for (const raw of patterns) {
+      const re = new RegExp(raw.source, raw.flags);
+      const m = text.match(re);
+      if (m) leaked.push(m[0]);
     }
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  throw new Error(`Preview server did not become ready at ${url} within ${timeoutMs}ms`);
+    return { brokenImages, horizontalOverflow, leakedTokens: Array.from(new Set(leaked)) };
+  }, LEAK_PATTERNS.map((r) => ({ source: r.source, flags: r.flags })));
 }
 
-function parseArgs(argv) {
-  const opts = { outDir: path.resolve('.frontbuild/tmp-shots'), only: null, baseUrl: '' };
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--out-dir' && argv[i + 1]) opts.outDir = path.resolve(argv[++i]);
-    else if (argv[i] === '--only' && argv[i + 1]) opts.only = new Set(argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
-    else if (argv[i] === '--base-url' && argv[i + 1]) opts.baseUrl = argv[++i];
+async function captureSingleScreen(browser, baseUrl, outDir, spec, storageState) {
+  const { context, page } = await createIsolatedContext(browser, spec, {
+    freezeStatic: true,
+    storageState,
+  });
+  try {
+    const pageErrors = [];
+    const failedAssets = [];
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
+    page.on('response', (res) => {
+      if (res.status() >= 400 && !res.url().endsWith('/favicon.ico')) {
+        failedAssets.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
+    for (const act of spec.actions || []) {
+      if (act.type === 'click') await page.locator(act.selector).first().click();
+      if (act.type === 'waitMs') await page.waitForTimeout(act.ms);
+    }
+
+    const { stateReady, fontsReady } = await waitForPageReady(page, {
+      readySelector: spec.readySelector,
+      waitGoneSelector: spec.waitGoneSelector,
+    });
+    const domTelemetry = await collectDomSanity(page);
+
+    const filename = `${spec.screen_id}.png`;
+    const shotPath = path.join(outDir, filename);
+    const mask = (spec.maskSelectors || []).map((sel) => page.locator(sel));
+    await page.screenshot({
+      path: shotPath,
+      fullPage: false,
+      animations: 'disabled',
+      ...(mask.length ? { mask } : {}),
+    });
+
+    return {
+      screen_id: spec.screen_id,
+      filename,
+      path: shotPath,
+      shell: spec.shell,
+      domain: spec.domain,
+      theme: spec.theme,
+      viewport: spec.viewport,
+      profile: spec.profile || 'A',
+      ready_selector: spec.readySelector || '',
+      source_paths: spec.source_paths || [],
+      carried_forward: false,
+      sanity: {
+        fonts_ready: fontsReady,
+        state_ready: stateReady,
+        page_errors: pageErrors.length,
+        broken_images: domTelemetry.brokenImages,
+        failed_assets: failedAssets.length,
+        horizontal_overflow: domTelemetry.horizontalOverflow,
+        leaked_tokens: domTelemetry.leakedTokens,
+        notes: [...pageErrors, ...failedAssets].slice(0, 5).join(' | '),
+      },
+    };
+  } finally {
+    await context.close();
   }
-  return opts;
 }
 
-async function run() {
-  const opts = parseArgs(process.argv.slice(2));
-  fs.mkdirSync(opts.outDir, { recursive: true });
+export async function captureStaticScreens({
+  browser,
+  baseUrl,
+  outDir,
+  screens = SCREENS,
+  only = null,
+  concurrency = defaultConcurrency(),
+  storageState = '',
+  failFast = false,
+}) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const targets = only ? screens.filter((s) => only.has(s.screen_id)) : screens;
+  const startedAt = Date.now();
+  let retriedScreens = 0;
+  let failedScreens = 0;
 
-  // Dynamically import Playwright from the target project
+  const captured = await runPool(targets, concurrency, async (spec) => {
+    try {
+      const { value, retries } = await withRetry(
+        () => captureSingleScreen(browser, baseUrl, outDir, spec, storageState),
+        1,
+      );
+      if (retries > 0) retriedScreens += 1;
+      value.sanity.retries = retries;
+      return value;
+    } catch (err) {
+      if (failFast) throw err;
+      failedScreens += 1;
+      return {
+        screen_id: spec.screen_id,
+        filename: `${spec.screen_id}.png`,
+        path: path.join(outDir, `${spec.screen_id}.png`),
+        shell: spec.shell,
+        domain: spec.domain,
+        theme: spec.theme,
+        viewport: spec.viewport,
+        profile: spec.profile || 'A',
+        ready_selector: spec.readySelector || '',
+        source_paths: spec.source_paths || [],
+        carried_forward: false,
+        sanity: {
+          fonts_ready: false,
+          state_ready: false,
+          page_errors: 0,
+          broken_images: 0,
+          failed_assets: 0,
+          horizontal_overflow: false,
+          leaked_tokens: [],
+          capture_error: String(err && err.stack ? err.stack : err),
+          retries: 1,
+          notes: String(err),
+        },
+      };
+    }
+  });
+
+  return {
+    screens: captured,
+    metrics: {
+      capture_ms: Date.now() - startedAt,
+      concurrency: Math.max(1, Number(concurrency) || 1),
+      retried_screens: retriedScreens,
+      failed_screens: failedScreens,
+    },
+  };
+}
+
+async function main() {
+  const opts = parseCommonArgs(process.argv.slice(2));
+  const outDir = opts.outDir || path.resolve('.frontbuild/tmp-shots');
   const { chromium } = await import('playwright');
 
-  let serverProc = null;
-  let baseUrl = opts.baseUrl;
-  try {
-    if (!baseUrl) {
-      const port = await getFreePort();
-      baseUrl = `http://127.0.0.1:${port}`;
-      // Adapt command to target project's static preview / isolated frontend dev harness
-      serverProc = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['vite', 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
-        stdio: 'ignore',
-        env: { ...process.env, FRONTBUILD_MOCK: '1' },
-      });
-      await waitForHttp(baseUrl);
-    }
-
+  await withPreviewServer({ baseUrl: opts.baseUrl }, async (baseUrl) => {
     const browser = await chromium.launch();
-    const manifestScreens = [];
+    let result;
     try {
-      const targets = opts.only ? SCREENS.filter((s) => opts.only.has(s.screen_id)) : SCREENS;
-      for (const spec of targets) {
-        const [w, h] = spec.viewport.split('x').map(Number);
-        const context = await browser.newContext({
-          viewport: { width: w, height: h },
-          colorScheme: spec.theme === 'light' ? 'light' : 'dark',
-          reducedMotion: 'reduce',
-        });
-        const page = await context.newPage();
-        const pageErrors = [];
-        const failedAssets = [];
-        page.on('pageerror', (err) => pageErrors.push(String(err)));
-        page.on('response', (res) => {
-          if (res.status() >= 400 && !res.url().endsWith('/favicon.ico')) {
-            failedAssets.push(`${res.status()} ${res.url()}`);
-          }
-        });
-
-        await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'networkidle' });
-        for (const act of spec.actions || []) {
-          if (act.type === 'click') await page.locator(act.selector).first().click();
-          if (act.type === 'waitMs') await page.waitForTimeout(act.ms);
-        }
-
-        // Gate 1 & 4: Fonts + explicit state-ready selector
-        let stateReady = false;
-        try {
-          await page.waitForSelector(spec.readySelector, { state: 'visible', timeout: 8000 });
-          stateReady = true;
-        } catch {
-          stateReady = false;
-        }
-        const fontsReady = await page.evaluate(async () => {
-          if (!document.fonts) return true;
-          await document.fonts.ready;
-          return true;
-        });
-
-        // Gate 3 & 5: Broken images + 50ms DOM sanity telemetry
-        const domTelemetry = await page.evaluate((patterns) => {
-          const imgs = Array.from(document.querySelectorAll('img')).filter((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-          });
-          const brokenImages = imgs.filter((img) => !img.complete || img.naturalWidth === 0).length;
-          const horizontalOverflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
-          const text = (document.body?.innerText || '').slice(0, 60000);
-          const leaked = [];
-          for (const raw of patterns) {
-            const re = new RegExp(raw.source, raw.flags);
-            const m = text.match(re);
-            if (m) leaked.push(m[0]);
-          }
-          return { brokenImages, horizontalOverflow, leakedTokens: Array.from(new Set(leaked)) };
-        }, LEAK_PATTERNS.map((r) => ({ source: r.source, flags: r.flags })));
-
-        const filename = `${spec.screen_id}.png`;
-        const shotPath = path.join(opts.outDir, filename);
-        await page.screenshot({ path: shotPath, fullPage: false, animations: 'disabled' });
-        await context.close();
-
-        manifestScreens.push({
-          screen_id: spec.screen_id,
-          filename,
-          path: shotPath,
-          shell: spec.shell,
-          domain: spec.domain,
-          theme: spec.theme,
-          viewport: spec.viewport,
-          profile: spec.profile || 'A',
-          ready_selector: spec.readySelector,
-          sanity: {
-            fonts_ready: fontsReady,
-            state_ready: stateReady,
-            page_errors: pageErrors.length,
-            broken_images: domTelemetry.brokenImages,
-            failed_assets: failedAssets.length,
-            horizontal_overflow: domTelemetry.horizontalOverflow,
-            leaked_tokens: domTelemetry.leakedTokens,
-            notes: [...pageErrors, ...failedAssets].slice(0, 5).join(' | '),
-          },
-        });
-      }
+      result = await captureStaticScreens({
+        browser,
+        baseUrl,
+        outDir,
+        only: opts.only,
+        concurrency: opts.concurrency,
+        storageState: opts.storageState,
+        failFast: opts.failFast,
+      });
     } finally {
       await browser.close();
     }
 
-    const manifestPath = path.join(opts.outDir, 'evidence_manifest.json');
+    const manifestPath = path.join(outDir, 'evidence_manifest.json');
     fs.writeFileSync(
       manifestPath,
       JSON.stringify(
         {
-          schema_version: '1.0',
+          schema_version: '2.0',
           generated_at: new Date().toISOString(),
+          tier: 'tier2',
           adapter: 'frontbuild-static-capture',
-          screens: manifestScreens,
+          lane_metrics: result.metrics,
+          screens: result.screens,
         },
         null,
         2,
       ),
       'utf8',
     );
-    console.log(`Captured ${manifestScreens.length} screens -> ${manifestPath}`);
-  } finally {
-    killTree(serverProc);
-  }
+    console.log(`Captured ${result.screens.length} screens -> ${manifestPath}`);
+  });
 }
 
-run().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (isDirectRun(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

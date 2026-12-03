@@ -10,7 +10,7 @@ import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import child_path, copy_probe_reports, load_manifest, write_json, write_text
+from . import child_path, copy_probe_reports, load_manifest, read_json, write_json, write_text
 from .anchor_lint import lint_style_anchor
 from .pixel_diff import decode_png
 from .scoring import SHARED_GLOBS
@@ -79,10 +79,128 @@ def verify_dirty_protection(project_root, baseline_dirty, owned_files=None):
     return {"ok": not modified and not leaked, "modified_baseline": modified, "outside_owned": leaked}
 
 
-def init_project_profile(project_root, fast_gate_cmds, final_gate_cmds, redlines, shared_globs=None, fixtures=None):
-    profile = {"fast_gate_cmds": list(fast_gate_cmds), "final_gate_cmds": list(final_gate_cmds),
+_SPA_ROUTER_DEPS = (
+    "react-router", "react-router-dom", "vue-router", "next", "nuxt",
+    "@sveltejs/kit", "@tanstack/react-router", "@remix-run/react",
+)
+
+
+def _walk_limited(root, max_depth=3, skip_dirs=None):
+    skip = skip_dirs or {"node_modules", ".git", "dist", "build", ".next", ".nuxt", ".frontbuild", "__pycache__"}
+    root_depth = len(root.parts)
+    for current, dirs, files in os.walk(root):
+        cur_path = Path(current)
+        depth = len(cur_path.parts) - root_depth
+        dirs[:] = [d for d in sorted(dirs) if d not in skip and not d.startswith(".cache")]
+        if depth >= max_depth:
+            dirs[:] = []
+        yield cur_path, dirs, sorted(files)
+
+
+def detect_project_tier(project_root):
+    """Inspect target repository to recommend Tier 0 / Tier 1 / Tier 2 fixture strategy."""
+    root = Path(project_root).resolve()
+    pkg_path = root / "package.json"
+    pkg = {}
+    if pkg_path.is_file():
+        try:
+            pkg = read_json(pkg_path)
+        except (ValueError, OSError):
+            pkg = {}
+    deps = {}
+    for section in ("dependencies", "devDependencies", "peerDependencies"):
+        part = pkg.get(section)
+        if isinstance(part, dict):
+            deps.update(part)
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+
+    pw_configs = [p.name for p in root.glob("playwright.config.*") if p.is_file()]
+    vitest_configs = [p for p in root.glob("vitest.config.*") if p.is_file()]
+    has_playwright_test = "@playwright/test" in deps or bool(pw_configs)
+    has_playwright = "playwright" in deps or has_playwright_test
+    has_storybook = any(k.startswith("@storybook/") for k in deps) or (root / ".storybook").is_dir()
+    vitest_browser_cfg = any(
+        "browser" in p.read_text(encoding="utf-8", errors="ignore") for p in vitest_configs
+    )
+    has_vitest_browser = "@vitest/browser" in deps or ("vitest" in deps and vitest_browser_cfg)
+    has_axe_playwright = "@axe-core/playwright" in deps
+    has_msw = "msw" in deps or "@msw/playwright" in deps
+    has_spa_router = any(dep in deps for dep in _SPA_ROUTER_DEPS)
+
+    existing_capture_scripts = []
+    html_entries = 0
+    route_files_estimate = 0
+    for cur_path, _, files in _walk_limited(root, max_depth=3):
+        rel = cur_path.relative_to(root).as_posix()
+        for fname in files:
+            low = fname.lower()
+            if low.endswith(".html") and rel in (".", "public", "src"):
+                html_entries += 1
+            if re.search(r"(capture|screenshot|visual).*\.(mjs|js|ts)$", low):
+                existing_capture_scripts.append((cur_path / fname).relative_to(root).as_posix())
+            if any(seg in rel.split("/") for seg in ("pages", "routes", "views", "app")) and low.endswith(
+                (".tsx", ".jsx", ".vue", ".svelte", ".html")
+            ):
+                route_files_estimate += 1
+
+    preview_cmd = None
+    for key in ("preview", "dev", "start"):
+        if key in scripts:
+            preview_cmd = "npm run " + key
+            break
+
+    reasons = []
+    if has_playwright_test or has_storybook or has_vitest_browser:
+        tier = "tier1"
+        if has_playwright_test:
+            reasons.append("Detected @playwright/test or playwright.config.* (mount native runner)")
+        if has_storybook:
+            reasons.append("Detected Storybook (.storybook/ or @storybook/*)")
+        if has_vitest_browser:
+            reasons.append("Detected Vitest Browser Mode")
+    elif not pkg_path.is_file() or (route_files_estimate <= 3 and html_entries <= 3 and not has_spa_router):
+        tier = "tier0"
+        if not pkg_path.is_file():
+            reasons.append("No package.json detected (static/prototype project)")
+        else:
+            reasons.append("Small surface area (<=3 routes/HTML entries and no SPA router)")
+    else:
+        tier = "tier2"
+        reasons.append("Multi-screen SPA without native Playwright Test / Storybook / Vitest Browser runner")
+
+    if existing_capture_scripts:
+        reasons.append("Existing capture scripts found: " + ", ".join(existing_capture_scripts[:3]))
+
+    return {
+        "project_root": str(root),
+        "recommended_tier": tier,
+        "reasons": reasons,
+        "recommended_concurrency": min(4, max(1, (os.cpu_count() or 4) // 2)),
+        "capabilities": {
+            "has_package_json": pkg_path.is_file(),
+            "has_playwright_test": has_playwright_test,
+            "has_playwright": has_playwright,
+            "has_storybook": has_storybook,
+            "has_vitest_browser": has_vitest_browser,
+            "has_axe_playwright": has_axe_playwright,
+            "has_msw": has_msw,
+            "has_spa_router": has_spa_router,
+            "playwright_configs": pw_configs,
+            "existing_capture_scripts": existing_capture_scripts,
+            "html_entries": html_entries,
+            "route_files_estimate": route_files_estimate,
+            "preview_cmd": preview_cmd,
+        },
+    }
+
+
+def init_project_profile(project_root, fast_gate_cmds, final_gate_cmds, redlines, shared_globs=None,
+                         fixture_tier="tier2", fixture_lanes=None):
+    profile = {"schema_version": "2.0",
+               "fixture_tier": fixture_tier or "tier2",
+               "fixture_lanes": fixture_lanes if fixture_lanes is not None else {"parallel": [], "serial": []},
+               "fast_gate_cmds": list(fast_gate_cmds), "final_gate_cmds": list(final_gate_cmds),
                "redlines": list(redlines), "shared_globs": SHARED_GLOBS if shared_globs is None else shared_globs,
-               "fixtures": fixtures if fixtures is not None else {},
                "dirty_baseline_snapshot": capture_dirty_snapshot(project_root)}
     write_json(_home(project_root) / "project_profile.json", profile)
     return profile
@@ -110,7 +228,7 @@ def _canonical_domain(words):
     return joined
 
 
-def _inferred_manifest(shots, adapter):
+def _inferred_manifest(shots, adapter, tier="legacy"):
     screens = []
     for path in sorted(shots):
         words = re.sub(r"^\d+[-_]", "", path.stem).lower().split("-")
@@ -128,7 +246,7 @@ def _inferred_manifest(shots, adapter):
         screens.append({"screen_id": path.stem, "filename": path.name, "path": str(path.resolve()),
                         "shell": shell, "domain": domain, "theme": theme,
                         "viewport": viewport, "profile": profile})
-    return {"schema_version": "1.0", "generated_at": datetime.now(timezone.utc).isoformat(),
+    return {"schema_version": "2.0", "tier": tier, "generated_at": datetime.now(timezone.utc).isoformat(),
             "adapter": adapter, "screens": screens}
 
 
