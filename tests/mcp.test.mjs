@@ -1,21 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { callTool, InvalidToolInput } from '../dist/mcp/tools.js';
+import { validateSchema } from '../dist/engine/schema-validator.js';
 const root = fileURLToPath(new URL('..', import.meta.url));
-const names = [
-  'frontbuild_session',
-  'frontbuild_anchor',
-  'frontbuild_capture',
-  'frontbuild_judge',
-  'frontbuild_fix_gate',
-  'frontbuild_finish',
-];
 // Parse the wire independently from the server's implementation.
 function client(t, framing, { env = process.env, onProgress } = {}) {
   const child = spawn(process.execPath, ['bin/run-node.cjs', 'dist/mcp/server.js'], {
@@ -112,7 +106,6 @@ for (const framing of ['line', 'length'])
       c.notify('notifications/initialized');
       const [ping, list] = await Promise.all([c.request('ping'), c.request('tools/list')]);
       assert.deepEqual(ping.result, {});
-      assert.deepEqual(list.result.tools.map((t) => t.name).sort(), [...names].sort());
       for (const tool of list.result.tools) assert.equal(tool.inputSchema.type, 'object');
       const project = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-mcp-')));
       t.after(() => fs.rmSync(project, { recursive: true, force: true }));
@@ -164,6 +157,91 @@ for (const framing of ['line', 'length'])
       assert.equal(probeOnlyBody.next_action, 'capture');
     },
   );
+
+// The engine validator handles the field constraints and anyOf. Apply the
+// advertised allOf/if/then clauses as a client would when selecting an action.
+function validateAdvertised(input, { allOf = [], ...base }) {
+  validateSchema(input, base);
+  for (const clause of allOf) {
+    try { validateSchema(input, clause.if); }
+    catch { continue; }
+    validateSchema(input, clause.then);
+  }
+}
+
+test('tools/list and callTool agree on each action, step and conditional input', async (t) => {
+  const trace = { step: 'trace', run_id: 'r', evidence_key: 'e', p2_traced: [] };
+  const finalize = { step: 'finalize', run_id: 'r', calibrate: true };
+  const valid = {
+    frontbuild_session: [
+      { action: 'start' }, { action: 'status' },
+      { action: 'import', style_anchor_path: 'a' }, { action: 'import_legacy', style_anchor_path: 'a' },
+    ],
+    frontbuild_anchor: [
+      { action: 'brief', brief: {} }, { action: 'design_search', query: 'q' }, { action: 'concept_seed', mode: 'read' },
+      { action: 'visual_picker', key: 'k' }, { action: 'visual_picker', mocks_dir: 'm', payload_path: 'p' },
+      { action: 'freeze', style_anchor_path: 'a' }, { action: 'freeze', style_anchor_md: 'a' },
+    ],
+    frontbuild_capture: [{}],
+    frontbuild_judge: [
+      { step: 'beat1', run_id: 'r' }, trace, { ...finalize, p1_slices: [] },
+      { ...finalize, calibration: { adjustments: [], cross_shell_findings: [], parity_summary: '' } },
+    ],
+    frontbuild_fix_gate: [{ action: 'prepare' }, { action: 'verify', results: [] }],
+    frontbuild_finish: [{ action: 'spot_verify', screen_ids: ['s'] }, { action: 'archive' }],
+  };
+  const invalid = {
+    frontbuild_anchor: [
+      { action: 'freeze', design_md: 'a' }, { action: 'visual_picker', mocks_dir: 'm' },
+      { action: 'visual_picker', payload_path: 'p' },
+    ],
+    frontbuild_judge: [
+      { step: 'beat1', run_id: 'r', calibrate: true }, { ...trace, calibrate: true }, finalize,
+    ],
+  };
+  const c = client(t, 'line');
+  const { result } = await c.request('tools/list');
+  assert.deepEqual(result.tools.map((tool) => tool.name).sort(), Object.keys(valid).sort());
+  // Abort after input validation so every accepted variant can be tested without workflow state.
+  const signal = AbortSignal.abort(new Error('validated'));
+  for (const { name, inputSchema } of result.tools) {
+    const cases = valid[name];
+    const selector = name === 'frontbuild_judge' ? 'step' : 'action';
+    const expected = [...new Set(cases.map((args) => args[selector]))];
+    if (name === 'frontbuild_capture') {
+      assert.equal(inputSchema.properties.action, undefined);
+      assert.equal(inputSchema.properties.step, undefined);
+    } else {
+      assert.deepEqual(inputSchema.properties[selector].enum, expected);
+      assert.deepEqual(inputSchema.allOf.map((clause) => clause.if.properties[selector].const), expected);
+    }
+    for (const args of cases) {
+      const input = { project_root: root, ...args };
+      validateAdvertised(input, inputSchema);
+      await assert.rejects(callTool(name, input, signal), (error) => error === signal.reason);
+    }
+    for (const args of [...(invalid[name] ?? []), { ...cases[0], unknown: true }, { [selector]: 'unknown' }]) {
+      const input = { project_root: root, ...args };
+      assert.throws(() => validateAdvertised(input, inputSchema));
+      await assert.rejects(callTool(name, input, signal), InvalidToolInput);
+    }
+  }
+});
+
+test('CLI accepts a valid input and reports a judge field on the wrong step', (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-cli-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const cli = (name, input) => spawnSync(process.execPath, ['dist/cli.js', name, '-'], {
+    cwd: root, encoding: 'utf8', input: JSON.stringify({ project_root: project, ...input }),
+  });
+  const start = cli('frontbuild_session', { action: 'start', change_id: 'cli' });
+  assert.equal(start.status, 0, start.stderr);
+  assert.equal(JSON.parse(start.stdout).session.change_id, 'cli');
+  const invalid = cli('frontbuild_judge', { step: 'beat1', run_id: 'r', calibrate: true });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Unexpected field \$\.calibrate/);
+});
+
 for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['SIGTERM'])])
   test(
     'MCP ' + stop + ' terminates the capture subprocess tree and releases the project lock',

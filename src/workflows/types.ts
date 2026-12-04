@@ -346,115 +346,13 @@ export interface McpStepResponse<T = unknown> {
   message?: string;
   data?: T;
 }
-interface ProjectInput {
-  project_root: string;
-  change_id?: string;
-}
-export type FrontbuildSessionInput = ProjectInput &
-  (
-    | {
-        action: 'start';
-        locale?: string;
-        mode?: SessionMode;
-        panels?: PanelInput[];
-        auto?: boolean;
-        max_rounds?: number;
-        stop_gate?: StopGate;
-        fixture_tier?: FixtureTier;
-        fixture_lanes?: FixtureLanes;
-        fast_gate_cmds?: Command[];
-        final_gate_cmds?: Command[];
-        redlines?: string[];
-      }
-    | { action: 'status' }
-    | {
-        action: 'import' | 'import_legacy';
-        style_anchor_path: string;
-        baseline_doc_path?: string;
-        roadmap_doc_path?: string;
-        shots_dir?: string;
-      }
-  );
-export type FrontbuildAnchorInput = ProjectInput &
-  (
-    | { action: 'brief'; brief: string | Record<string, unknown> }
-    | {
-        action: 'design_search';
-        query: string;
-        project_name?: string;
-        domain?: string;
-        stack?: string;
-        max_results?: number;
-      }
-    | { action: 'concept_seed'; mode: 'operate' | 'persuade' | 'read' | 'experience'; scope?: string }
-    | ({ action: 'visual_picker'; wait?: boolean; answer?: { optionId: string; rerollRegister?: string }; reroll_register?: 'plain' | 'safer' | 'bolder' } & (
-        | { key: string; mocks_dir?: string; payload_path?: string }
-        | { key?: string; mocks_dir: string; payload_path: string }
-      ))
-    | ({ action: 'freeze'; design_md?: string } & (
-        | { style_anchor_md: string }
-        | { style_anchor_path: string }
-      ))
-  );
-export interface FrontbuildCaptureInput extends ProjectInput {
-  enabled_panels?: PanelInput[];
-  declared_screens?: (string | { screen_id: string })[];
-  enable_pruning?: boolean;
-  max_per_slice?: number;
-  max_concurrency?: number;
-  round_index?: number;
-  manifest_path?: string;
-  fixture_lanes?: FixtureLanes;
-  changed_files?: string[];
-  expected_changed?: string[];
-  artifact_dir?: string;
-}
-export type FrontbuildJudgeInput = ProjectInput & {
-  round_index?: number;
-  run_id: string;
-  calibrate?: boolean;
-} & (
-    | { step: 'beat1'; p2?: P2BlindPhase1[]; p3?: P3Lifecycle; p4?: P4Motion; p5?: P5Usability }
-    | { step: 'trace'; evidence_key: string; p2_traced: P2TracePhase2[] }
-    | { step: 'finalize'; calibration: P1Calibration; p1_slices?: P1VisualSlice[] }
-    | { step: 'finalize'; p1_slices: P1VisualSlice[]; calibration?: P1Calibration }
-  );
-export interface FixWorker {
-  worker_id: string;
-  owned_files: string[];
-  tasks?: string[];
-  instructions?: string;
-}
-export type FrontbuildFixGateInput = ProjectInput & { round_index?: number } & (
-    | { action: 'prepare'; wave_a?: FixWorker; wave_b?: FixWorker[] }
-    | { action: 'verify'; results: FixWorkerResult[] }
-  );
-export type FrontbuildFinishInput = ProjectInput &
-  (
-    | {
-        action: 'spot_verify';
-        screen_ids: string[];
-        artifact_dir?: string;
-        capture_cmd?: Command;
-        before_manifest?: string;
-        after_manifest?: string;
-        round_index?: number;
-      }
-    | {
-        action: 'archive';
-        user_decision?: 'approve';
-        final_round_dir?: string;
-        allow_superseded?: boolean;
-        run_final_gate?: boolean;
-        remaining_roadmap_md?: string;
-        artifact_dir?: string;
-      }
-  );
-export interface McpToolInputs {
-  frontbuild_session: FrontbuildSessionInput;
-  frontbuild_anchor: FrontbuildAnchorInput;
-  frontbuild_capture: FrontbuildCaptureInput;
-  frontbuild_judge: FrontbuildJudgeInput;
-  frontbuild_fix_gate: FrontbuildFixGateInput;
-  frontbuild_finish: FrontbuildFinishInput;
-}
+export type {
+  FrontbuildSessionInput,
+  FrontbuildAnchorInput,
+  FrontbuildCaptureInput,
+  FrontbuildJudgeInput,
+  FrontbuildFixGateInput,
+  FrontbuildFinishInput,
+  McpToolInputs,
+  FixWorker,
+} from '../mcp/contracts.js';
