@@ -366,6 +366,44 @@ test('legacy adapter infers metadata and forwards probe reports', () => {
   assert.equal(entry.sanity?.fonts_ready, undefined);
   assert.equal(entry.sanity?.page_errors, undefined);
 });
+
+test('direct-run guards recognize scripts invoked through a linked directory', (t) => {
+  const linkBase = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-link-'));
+  t.after(() => fs.rmSync(linkBase, { recursive: true, force: true }));
+  const target = path.join(linkBase, 'target');
+  const linkDir = path.join(linkBase, 'link');
+  fs.mkdirSync(path.join(target, 'scripts'), { recursive: true });
+  fs.symlinkSync(target, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const script = path.join(linkDir, 'legacy_adapter.mjs');
+  fs.copyFileSync(path.join(dir, 'legacy_adapter.mjs'), script);
+  const manifest = path.join(target, 'manifest.json');
+  const cli = spawnSync(process.execPath, [script, target, manifest], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.ok(fs.existsSync(manifest), 'legacy adapter should write the manifest');
+
+  const packScript = path.join(linkDir, 'scripts/pack-release.mjs');
+  fs.copyFileSync(path.join(root, 'scripts/pack-release.mjs'), packScript);
+  fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify({ version: '1.2.3' }));
+  fs.writeFileSync(path.join(target, 'plugin.json'), JSON.stringify({ version: '1.2.4' }));
+  const pack = spawnSync(process.execPath, [packScript, '--dry-run', '--tag', 'v1.2.3'], { encoding: 'utf8' });
+  assert.notEqual(pack.status, 0);
+  assert.match(pack.stderr, /Version mismatch: plugin\.json/);
+
+  const url = pathToFileURL(fs.realpathSync.native(script)).href;
+  const original = process.argv[1];
+  try {
+    process.argv[1] = script;
+    assert.equal(harness.isDirectRun(url), true);
+    process.argv[1] = path.join(linkDir, 'missing.mjs');
+    assert.equal(harness.isDirectRun(url), false);
+    process.argv[1] = packScript;
+    assert.equal(harness.isDirectRun(url), false);
+  } finally {
+    process.argv[1] = original;
+  }
+});
+
 test('static capture filters by --only, retries and surfaces persistent failures', async () => {
   let attempts = 0;
   const result = await staticCapture.captureStaticScreens({

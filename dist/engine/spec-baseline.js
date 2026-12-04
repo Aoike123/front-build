@@ -614,9 +614,13 @@ function preserveReceipt(home, removed = []) {
     if (!fs.existsSync(snapshot)) {
         const temp = fs.mkdtempSync(path.join(change, '.archived-'));
         try {
+            const base = path.toNamespacedPath(baseline);
             fs.cpSync(baseline, temp, { recursive: true, filter: (src) => {
-                    assertUnlinked(src);
-                    return path.relative(baseline, src) !== 'cleanup_pending.json';
+                    const rel = path.relative(base, path.toNamespacedPath(src));
+                    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))
+                        throw new Error('Unexpected baseline entry: ' + src);
+                    assertUnlinked(rel ? path.resolve(baseline, rel) : baseline);
+                    return rel !== 'cleanup_pending.json';
                 } });
             fs.renameSync(temp, snapshot);
         }

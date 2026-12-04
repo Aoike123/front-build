@@ -459,7 +459,7 @@ export function parseCommonArgs(argv) {
 export function isDirectRun(importMetaUrl) {
   if (!process.argv[1]) return false;
   try {
-    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(importMetaUrl));
+    return fs.realpathSync.native(path.resolve(process.argv[1])) === fs.realpathSync.native(fileURLToPath(importMetaUrl));
   } catch {
     return false;
   }

@@ -234,6 +234,7 @@ test('shared artifact cleanup, generation conflict and replay preserve other cha
   assert.ok(fs.existsSync(pending));
   assert.deepEqual((await finish(archive)).receipt, first.receipt);
   assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(changeDir(a.state), 'archived_baseline', 'cleanup_pending.json')), false);
   assert.equal(fs.existsSync(oldDir), false);
   const receiptFile = path.join(first.baseline_dir, 'publish_receipt.json');
   const firstReceipt = readJson(receiptFile);
@@ -277,6 +278,35 @@ test('shared artifact cleanup, generation conflict and replay preserve other cha
   assert.deepEqual(readJson(receiptFile), second.receipt);
   assert.equal(fs.readFileSync(a.p('.frontbuild/gates'), 'utf8'), 'A');
   await assert.rejects(finish({ ...archive, final_round_dir: a.round(1) }), /already archived/i);
+});
+
+test('archive completes cleanup with namespaced copy filter paths', async (t) => {
+  const ctx = project(t, { panels: ['P1'] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  evidence(ctx, [shot('s', 's.png')]);
+  await auditP1(ctx);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Done');
+
+  const copy = fs.cpSync;
+  let sawNamespaced = false;
+  try {
+    fs.cpSync = (src, dest, opts) => {
+      if (!opts?.filter) return copy(src, dest, opts);
+      return copy(src, dest, { ...opts, filter: (s, d) => {
+        const source = path.toNamespacedPath(s);
+        if (source.startsWith('\\\\?\\')) sawNamespaced = true;
+        return opts.filter(source, path.toNamespacedPath(d));
+      } });
+    };
+    const result = await finish({ ...ctx.base, action: 'archive', user_decision: 'approve' });
+    if (process.platform === 'win32') assert.ok(sawNamespaced);
+    assert.equal(fs.existsSync(path.join(result.baseline_dir, 'cleanup_pending.json')), false);
+    const snapshot = path.join(changeDir(ctx.state), 'archived_baseline');
+    assert.deepEqual(readJson(path.join(snapshot, 'publish_receipt.json')), result.receipt);
+    assert.equal(fs.existsSync(path.join(snapshot, 'cleanup_pending.json')), false);
+  } finally {
+    fs.cpSync = copy;
+  }
 });
 
 test('concurrent archive runs gates once and excludes a recapture of the archived round', async (t) => {

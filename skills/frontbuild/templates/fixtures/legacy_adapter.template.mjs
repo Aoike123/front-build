@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 // Customize these token lists during Stage 2 to match your project's naming conventions
 const KNOWN_SHELLS = ['desktop', 'mobile', 'embedded', 'standalone', 'web'];
@@ -69,7 +69,14 @@ export function buildManifestFromShotDir(shotsDir, outManifestPath, extras = {})
   return payload;
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+function isDirectRun() {
+  try {
+    return fs.realpathSync.native(path.resolve(process.argv[1])) === fs.realpathSync.native(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+if (isDirectRun()) {
   const shotsDir = path.resolve(process.argv[2] || '.');
   const outPath = path.resolve(process.argv[3] || path.join(shotsDir, 'evidence_manifest.json'));
   const m = buildManifestFromShotDir(shotsDir, outPath);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { deflateRawSync, gzipSync } from 'node:zlib';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 const includes = [
@@ -204,7 +204,14 @@ export async function packRelease({
     fs.rmSync(stage, { recursive: true, force: true });
   }
 }
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+function isDirectRun(importMetaUrl) {
+  try {
+    return fs.realpathSync.native(path.resolve(process.argv[1])) === fs.realpathSync.native(fileURLToPath(importMetaUrl));
+  } catch {
+    return false;
+  }
+}
+if (isDirectRun(import.meta.url)) {
   const args = process.argv.slice(2),
     get = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
   const result = await packRelease({
