@@ -1,182 +1,116 @@
-name: Verify & Build Multi-Platform Direct-Install Releases
+name: Verify and package Frontbuild
 
 on:
   push:
-    branches: ["main"]
-    tags: ["v*"]
+    branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag (e.g. v1.0.0) when triggering manually"
-        required: false
-        default: ""
+        description: Existing release tag
+        required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
-    name: Verify (${{ matrix.os }})
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Verify frontbuild
-        run: python scripts/verify_frontbuild.py
-      - name: Verify single SKILL.md isolation & CLI smoke checks
-        shell: python
+      - name: Validate manual release tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          import pathlib, subprocess, sys
-          root = pathlib.Path(".")
-          skills = list(root.rglob("SKILL.md"))
-          assert len(skills) == 1 and skills[0].as_posix() == "skills/frontbuild/SKILL.md", f"Expected 1 SKILL.md, got {skills}"
-          subprocess.check_call([sys.executable, "skills/frontbuild/engine/cli.py", "--help"])
-          subprocess.check_call([
-              sys.executable,
-              "skills/frontbuild/anchor/ui-ux-pro-max/scripts/search.py",
-              "minimalist dashboard", "--design-system", "-p", "CISmoke",
-          ])
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          const tag = process.env.RELEASE_TAG;
+          if (!/^v[0-9]+\.[0-9]+\.[0-9]+.*$/.test(tag)) throw new Error('Expected a version tag');
+          execFileSync('git', ['check-ref-format', 'refs/tags/' + tag]);
+          NODE
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: Record verified commit
+        id: revision
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check repository layout
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import assert from 'node:assert/strict';
+          const files = fs.readdirSync('.', { recursive: true, withFileTypes: true })
+            .filter(e => e.isFile()).map(e => path.join(e.parentPath, e.name).split(path.sep).join('/'))
+            .filter(p => !p.startsWith('.git/'));
+          assert.deepEqual(files.filter(p => path.posix.basename(p) === 'SKILL.md'), ['skills/frontbuild/SKILL.md']);
+          assert.deepEqual(files.filter(p => p.toLowerCase().endsWith('.py')), []);
+          NODE
+      - name: Materialize the pinned CI development lock
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const {name, version, devDependencies} = JSON.parse(fs.readFileSync('package.json'));
+          const pins = {
+            'typescript': ['5.9.3','jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=='],
+            '@types/node': ['22.20.7','F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw=='],
+            'undici-types': ['6.21.0','iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==']
+          };
+          const packages = {'': {name, version, devDependencies}};
+          for (const [pkg, [v, digest]] of Object.entries(pins)) {
+            packages['node_modules/' + pkg] = {version: v, dev: true, integrity: 'sha512-' + digest,
+              resolved: 'https://registry.npmjs.org/' + pkg + '/-/' + pkg.split('/').pop() + '-' + v + '.tgz'};
+          }
+          packages['node_modules/@types/node'].dependencies = {'undici-types': '~6.21.0'};
+          packages['node_modules/typescript'].bin = {tsc:'bin/tsc', tsserver:'bin/tsserver'};
+          fs.writeFileSync('package-lock.json', JSON.stringify({name,version,lockfileVersion:3,requires:true,packages}));
+          NODE
+      - run: npm ci
+      - run: node bin/run-node.cjs --typecheck
+      - run: node bin/run-node.cjs --build
+      - run: git diff --exit-code -- dist
+      - name: Check for untracked compiled modules
+        run: node -e "const cp=require('node:child_process'); if(cp.execFileSync('git',['ls-files','--others','--exclude-standard','--','dist'],{encoding:'utf8'}).trim()) process.exit(1)"
+      - run: node bin/run-node.cjs --test
 
   release:
-    name: Package 3-OS Direct-Install Bundles
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Build portable + Windows/macOS/Linux offline direct-install archives
-        shell: python
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: Confirm tag still identifies the verified commit
+        shell: bash
+        env:
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Package portable and five verified offline bundles
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          import hashlib, os, pathlib, shutil, tarfile, urllib.request, zipfile
-
-          tag = os.environ["RELEASE_TAG"]
-          root = pathlib.Path(".").resolve()
-          dist = root / "dist"
-          dist.mkdir(exist_ok=True)
-
-          checksums_file = root / "skills/frontbuild/anchor/impeccable/scripts/engine-checksums.txt"
-          engine_ver = (root / "skills/frontbuild/anchor/impeccable/scripts/VERSION").read_text(encoding="utf-8").strip()
-          expected = {}
-          for line in checksums_file.read_text(encoding="utf-8").splitlines():
-              line = line.strip()
-              if not line or line.startswith("#"):
-                  continue
-              ver, asset, digest = line.split()[:3]
-              if ver == engine_ver:
-                  expected[asset] = digest.lower()
-
-          include_roots = [
-              "plugin.json",
-              ".claude-plugin",
-              ".codex-plugin",
-              "assets",
-              "skills",
-              "README.md",
-          ]
-
-          def iter_bundle_files():
-              for entry in include_roots:
-                  p = root / entry
-                  if p.is_file():
-                      yield p
-                  elif p.is_dir():
-                      for f in sorted(p.rglob("*")):
-                          if not f.is_file():
-                              continue
-                          rel = f.relative_to(root).as_posix()
-                          if "__pycache__" in f.parts or rel.endswith((".pyc", ".pyo")):
-                              continue
-                          if rel.startswith("skills/frontbuild/anchor/impeccable/scripts/bin/"):
-                              continue
-                          yield f
-
-          base_files = list(iter_bundle_files())
-
-          def write_zip(out_path, extra_files=()):
-              with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-                  files = [(f, f.relative_to(root).as_posix()) for f in base_files]
-                  scripts = "skills/frontbuild/anchor/impeccable/scripts/"
-                  for src, arcname in [*files, *extra_files]:
-                      if arcname == scripts + "impeccable" or (
-                          arcname.startswith(scripts + "bin/") and arcname.endswith("/impeccable")
-                      ):
-                          info = zipfile.ZipInfo.from_file(src, arcname)
-                          info.create_system = 3
-                          info.external_attr = 0o100755 << 16
-                          zf.writestr(info, pathlib.Path(src).read_bytes(), zipfile.ZIP_DEFLATED, compresslevel=9)
-                      else:
-                          zf.write(src, arcname)
-
-          def write_targz(out_path, extra_files=()):
-              with tarfile.open(out_path, "w:gz") as tf:
-                  for f in base_files:
-                      rel = f.relative_to(root).as_posix()
-                      info = tf.gettarinfo(str(f), arcname=rel)
-                      if rel.endswith("impeccable/scripts/impeccable"):
-                          info.mode = 0o755
-                      with f.open("rb") as fh:
-                          tf.addfile(info, fh)
-                  for src, arcname in extra_files:
-                      info = tf.gettarinfo(str(src), arcname=arcname)
-                      info.mode = 0o755
-                      with pathlib.Path(src).open("rb") as fh:
-                          tf.addfile(info, fh)
-
-          # 1. Cross-platform portable direct-install zip
-          portable_zip = dist / f"front-build-{tag}-portable.zip"
-          write_zip(portable_zip)
-
-          # 2. Fetch & SHA-256 verify all 5 official engine binaries for 3-OS offline direct-install bundles
-          cache_dir = root / ".tmp-engines"
-          cache_dir.mkdir(exist_ok=True)
-          targets = [
-              ("windows-x64", "impeccable-windows-x64.exe", "windows-x64/impeccable.exe", "zip"),
-              ("darwin-arm64", "impeccable-darwin-arm64", "darwin-arm64/impeccable", "tar.gz"),
-              ("darwin-x64", "impeccable-darwin-x64", "darwin-x64/impeccable", "tar.gz"),
-              ("linux-x64", "impeccable-linux-x64", "linux-x64/impeccable", "tar.gz"),
-              ("linux-arm64", "impeccable-linux-arm64", "linux-arm64/impeccable", "tar.gz"),
-          ]
-          base_url = f"https://github.com/pbakaus/impeccable/releases/download/engine-v{engine_ver}"
-          for plat, asset, bin_rel, fmt in targets:
-              dest = cache_dir / asset
-              url = f"{base_url}/{asset}"
-              print(f"Downloading & verifying {url} ...")
-              urllib.request.urlretrieve(url, dest)
-              actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-              assert actual == expected[asset], f"SHA-256 mismatch for {asset}: {actual} != {expected[asset]}"
-              arcname = f"skills/frontbuild/anchor/impeccable/scripts/bin/{bin_rel}"
-              if fmt == "zip":
-                  write_zip(dist / f"front-build-{tag}-{plat}.zip", [(dest, arcname)])
-              else:
-                  write_targz(dist / f"front-build-{tag}-{plat}.tar.gz", [(dest, arcname)])
-
-          shutil.rmtree(cache_dir)
-
-          # 3. Emit SHA256SUMS.txt
-          sums = []
-          for artifact in sorted(dist.iterdir()):
-              if artifact.is_file() and artifact.name != "SHA256SUMS.txt":
-                  digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-                  sums.append(f"{digest}  {artifact.name}")
-          (dist / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
-          print("\n".join(sums))
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        run: node scripts/pack-release.mjs
+      - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          name: "Front Build ${{ inputs.tag || github.ref_name }}"
           generate_release_notes: true
-          files: dist/*
+          files: dist-release/*

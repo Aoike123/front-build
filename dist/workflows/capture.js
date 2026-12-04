@@ -1,0 +1,409 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { childPath, createRunId, readJson, runCommand, sha256Hex, writeJsonAtomic, } from '../engine/fs-utils.js';
+import { loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
+import { checkPngSanity, compareRounds } from '../engine/pixel-diff.js';
+import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } from '../engine/scoring.js';
+import { copyImages } from '../engine/report-gen.js';
+import { lintStyleAnchor } from '../engine/anchor-lint.js';
+import { captureWorkspaceSnapshot } from '../engine/spec-baseline.js';
+import { anchorPath, inProject, packet, positive, projectHome, roundDir, saveSession, sessionState, workRound, } from './session.js';
+export const reports = { P3: 'lifecycle_report', P4: 'motion_report', P5: 'flows_report' };
+export const probeSchemas = { P3: 'p3_lifecycle', P4: 'p4_motion', P5: 'p5_usability' };
+export const probeKeys = Object.keys(reports);
+export function revision(root) {
+    const r = spawnSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], {
+        encoding: 'utf8',
+        windowsHide: true,
+    });
+    return r.stdout?.trim() ?? '';
+}
+export const hashes = (m) => Object.fromEntries(m.screens.map((s) => [s.screen_id, sha256Hex(fs.readFileSync(s.path))]));
+export const byId = (m) => Object.fromEntries(m.screens.map((s) => [s.screen_id, s.path]));
+export function cleanNeutral(state) {
+    if (!state.neutral_dir || !fs.existsSync(state.neutral_dir))
+        return;
+    const temp = fs.realpathSync.native(os.tmpdir());
+    if (path.dirname(state.neutral_dir) !== temp ||
+        path.basename(state.neutral_dir) !== 'frontbuild-visual-' + state.run_id)
+        throw new Error('Invalid neutral directory');
+    const dir = childPath(temp, path.basename(state.neutral_dir));
+    // Only remove our own generated image names. Never recursively delete a path from a checkpoint.
+    for (const e of fs.readdirSync(dir)) {
+        if (!/^image-[1-9]\d*\.png$/.test(e))
+            throw new Error('Unexpected neutral directory entry');
+        fs.unlinkSync(childPath(dir, e));
+    }
+    fs.rmdirSync(dir);
+}
+export function blindScreens(state, slice, telemetry = false) {
+    return slice.screen_ids.map((alias) => {
+        const s = state.manifest.screens.find((s) => state.aliases[s.screen_id] === alias);
+        return {
+            screen_id: alias,
+            image: childPath(state.neutral_dir, alias.replace('screen-', 'image-') + '.png'),
+            theme: s.theme,
+            ...(/^\d+x\d+$/.test(s.viewport) ? { viewport: s.viewport } : {}),
+            ...(telemetry
+                ? {
+                    sanity: Object.fromEntries(Object.entries(s.sanity ?? {}).filter(([, v]) => typeof v === 'number' || typeof v === 'boolean')),
+                }
+                : {}),
+        };
+    });
+}
+function expandShellRoundDir(command) {
+    const win = process.platform === 'win32', variable = win ? '%FRONTBUILD_ROUND_DIR%' : '$FRONTBUILD_ROUND_DIR';
+    let quote = '', out = '';
+    for (let i = 0; i < command.length;) {
+        if (command.startsWith('{round_dir}', i)) {
+            out +=
+                quote === '"' ? variable : quote === "'" ? "'" + '"' + variable + '"' + "'" : '"' + variable + '"';
+            i += '{round_dir}'.length;
+            continue;
+        }
+        const c = command[i++];
+        out += c;
+        if ((win ? c === '^' && !quote : c === '\\' && quote !== "'") && i < command.length)
+            out += command[i++];
+        else if (c === quote)
+            quote = '';
+        else if (!quote && (c === '"' || (!win && c === "'")))
+            quote = c;
+    }
+    return out;
+}
+export function formatLaneCommands(entries, panels, dir, pruning, retained, skipped) {
+    const only = pruning && retained.length ? ['--only', [...retained].sort().join(',')] : [];
+    if (only.length && retained.some((s) => !SCREEN_ID_RE.test(s)))
+        throw new Error('Invalid screen ID for --only');
+    const noStatic = pruning && !retained.length;
+    const skip = new Set(skipped);
+    if (noStatic) {
+        skip.add('P1');
+        skip.add('P2');
+    }
+    const flags = skip.size ? ['--skip-panels', [...skip].sort().join(',')] : [];
+    const commands = [];
+    for (const entry of entries) {
+        const opts = typeof entry === 'object' && !Array.isArray(entry) ? entry : { cmd: entry };
+        const active = (opts.panels?.length ? opts.panels : panels).filter((p) => panels.includes(p));
+        if (!active.length || active.every((p) => skip.has(p)))
+            continue;
+        const cmd = opts.cmd, raw = typeof cmd === 'string' ? cmd : cmd.join(' ');
+        const supportsPanels = opts.supports_panels || raw.includes('{panels_flag}');
+        if (noStatic &&
+            !supportsPanels &&
+            (raw.includes('static_capture') || (!opts.panels && raw.includes('{only_flag}'))))
+            continue;
+        if (noStatic && opts.panels && !supportsPanels && active.some((p) => p === 'P1' || p === 'P2'))
+            throw new Error('Mixed lane requires supports_panels');
+        let result = typeof cmd === 'string' ? cmd : [...cmd];
+        for (const [token, parts, append] of [
+            ['{only_flag}', only, opts.supports_only],
+            ['{panels_flag}', flags, supportsPanels],
+        ]) {
+            if (Array.isArray(result)) {
+                if (result.includes(token))
+                    result = result.flatMap((a) => (a === token ? parts : a));
+                else if (append)
+                    result.push(...parts);
+            }
+            else if (result.includes(token))
+                result = result.replaceAll(token, parts.join(' '));
+            else if (append && parts.length)
+                result += ' ' + parts.join(' ');
+        }
+        // String commands retain the caller's shell quoting. Expand the path through
+        // an environment variable, so project directory names never become shell code.
+        if (typeof result === 'string') {
+            result = expandShellRoundDir(result).trim();
+        }
+        else
+            result = result.map((arg) => arg.replaceAll('{round_dir}', () => dir));
+        if (result.length)
+            commands.push(result);
+    }
+    return commands;
+}
+async function runLanes(parallel, serial, root, dir, max, signal) {
+    const controller = new AbortController(), abort = () => controller.abort(signal?.reason);
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort', abort, { once: true });
+    const run = (c) => runCommand(c, root, { signal: controller.signal, env: { ...process.env, FRONTBUILD_ROUND_DIR: dir } });
+    let next = 0;
+    try {
+        const workers = Array.from({ length: Math.min(4, max, parallel.length) }, async () => {
+            while (next < parallel.length) {
+                controller.signal.throwIfAborted();
+                try {
+                    await run(parallel[next++]);
+                }
+                catch (e) {
+                    if (!controller.signal.aborted)
+                        controller.abort(e);
+                    throw e;
+                }
+            }
+        });
+        await Promise.allSettled(workers);
+        controller.signal.throwIfAborted();
+        for (const c of serial)
+            await run(c);
+    }
+    finally {
+        signal?.removeEventListener('abort', abort);
+    }
+}
+export async function capture(input, signal) {
+    const session = sessionState(input), root = session.project_root, n = workRound(session, input.round_index), dir = roundDir(session, n);
+    const panels = input.enabled_panels ?? session.panels;
+    normalizeWeights(panels);
+    const max = positive(input.max_concurrency ?? 4, 'max_concurrency'), sliceSize = positive(input.max_per_slice ?? 10, 'max_per_slice');
+    const anchor = fs.readFileSync(anchorPath(root), 'utf8'), lint = lintStyleAnchor(anchor);
+    if (!anchor.trim() || !lint.ok)
+        throw new Error('Invalid style anchor: ' + lint.errors.join(', '));
+    const anchorHash = sha256Hex(anchor);
+    const previous = n > 1 ? roundDir(session, n - 1) : childPath(projectHome(root), 'baseline');
+    const priorPath = childPath(previous, 'evidence_manifest.json');
+    const prior = fs.existsSync(priorPath) ? loadManifest(priorPath, [root]) : undefined;
+    const currentWorkspace = captureWorkspaceSnapshot(root);
+    const currentHead = revision(root);
+    const ids = input.declared_screens?.map((s) => (typeof s === 'string' ? s : s.screen_id));
+    const expected = input.expected_changed ?? [];
+    const declared = [
+        ...new Set(ids ?? [...(n > 1 ? (prior?.screens.map((s) => s.screen_id) ?? []) : []), ...expected]),
+    ];
+    let changed = input.changed_files ?? [], cache, pruned = [], cachedProbes = [];
+    const cachePath = childPath(previous, 'verdict_cache.json'), scorePath = childPath(previous, 'scorecard.json');
+    if (n > 1 &&
+        prior &&
+        input.enable_pruning !== false &&
+        fs.existsSync(cachePath) &&
+        fs.existsSync(scorePath)) {
+        const c = readJson(cachePath);
+        const previousRoundPath = childPath(previous, 'round_state.json');
+        const previousRound = fs.existsSync(previousRoundPath)
+            ? readJson(previousRoundPath)
+            : undefined;
+        c.p1_screens ??= {};
+        c.p2_verdicts ??= {};
+        c.p2_traced_defects ??= [];
+        c.p1_adjustments ??= {};
+        c.probes ??= {};
+        c.screen_hashes ??= {};
+        if (c.workspace_snapshot) {
+            const a = new Set(c.workspace_snapshot), b = new Set(currentWorkspace);
+            changed = [
+                ...changed,
+                ...new Set([...a, ...b].filter((x) => !a.has(x) || !b.has(x)).map((x) => String(JSON.parse(x)[0]))),
+            ];
+        }
+        if ((!previousRound ||
+            (previousRound.step === 'done' && (!c.run_id || c.run_id === previousRound.run_id))) &&
+            c.reusable === true &&
+            c.capture_workspace_sha === sha256Hex(JSON.stringify(c.workspace_snapshot)) &&
+            c.style_anchor_sha256 === anchorHash &&
+            c.head === currentHead &&
+            panels.every((p) => c.enabled_panels.includes(p))) {
+            cache = c;
+            const card = readJson(scorePath);
+            const priorScreens = new Map(prior.screens.map((s) => [s.screen_id, s]));
+            card.screens = card.screens
+                .filter((s) => priorScreens.has(s.screen_id))
+                .map((s) => ({ ...s, source_paths: priorScreens.get(s.screen_id).source_paths ?? [] }));
+            const plan = computePruningPlan(card, changed, {
+                expected_changed: [
+                    ...expected,
+                    ...Object.values(c.p2_verdicts)
+                        .filter((v) => v.status === 'blocked')
+                        .map((v) => v.screen_id),
+                ],
+            }, session.profile.shared_globs, session.stop_gate.threshold);
+            const oldHashes = hashes(prior);
+            pruned = plan.pruned_screens.filter((id) => declared.includes(id) &&
+                oldHashes[id] === c.screen_hashes[id] &&
+                (!panels.includes('P1') || Object.hasOwn(c.p1_screens, id)) &&
+                (!panels.includes('P2') || Object.hasOwn(c.p2_verdicts, id)));
+            const normal = (p) => path.posix.normalize(p.replaceAll('\\', '/'));
+            const changes = new Set(changed.map(normal));
+            const touchesInput = (v) => ['fixture_paths', 'source_paths'].some((k) => {
+                const names = v[k];
+                return Array.isArray(names) && names.some((n) => typeof n === 'string' && changes.has(normal(n)));
+            });
+            const codeChanged = [...changes].some((p) => /(?:^|\/)(?:src|sources?|fixtures?|probes?|static_capture|run_fixtures|\w+_probe)(?:[./_-]|$)/i.test(p)) || prior.screens.some(touchesInput);
+            if (!plan.shared_layer_touched &&
+                !codeChanged &&
+                !touchesInput(prior) &&
+                declared.every((id) => Object.hasOwn(oldHashes, id)) &&
+                prior.screens.every((s) => declared.includes(s.screen_id))) {
+                cachedProbes = probeKeys.filter((p) => {
+                    const probe = c.probes[p];
+                    if (!probe || !prior[reports[p]] || !panels.includes(p) || !plan.pruned_panels.includes(p))
+                        return false;
+                    const entries = 'flow_results' in probe ? probe.flow_results : probe.probe_results;
+                    return (!touchesInput(probe) &&
+                        entries.length > 0 &&
+                        entries.every((e) => {
+                            const key = 'flow_id' in e ? e.flow_id : e.probe_id;
+                            const mapped = [
+                                ...e.mapped_screens,
+                                ...prior.screens.filter((s) => s[PROBES[p][0]]?.includes(key)).map((s) => s.screen_id),
+                            ];
+                            return (e.status !== 'BLOCKER' &&
+                                !touchesInput(e) &&
+                                mapped.length > 0 &&
+                                mapped.every((id) => pruned.includes(id)));
+                        }));
+                });
+            }
+        }
+    }
+    const active = !!(pruned.length || cachedProbes.length), retained = declared.filter((id) => !pruned.includes(id));
+    const lanes = input.fixture_lanes ?? session.profile.fixture_lanes;
+    const format = (l) => formatLaneCommands(l, panels, dir, active, retained, cachedProbes);
+    const parallel = format(lanes.parallel), serial = format(lanes.serial);
+    fs.mkdirSync(dir, { recursive: true });
+    const statePath = childPath(dir, 'round_state.json');
+    const oldState = fs.existsSync(statePath) ? readJson(statePath) : undefined;
+    const supplied = input.manifest_path ? inProject(root, input.manifest_path) : undefined;
+    const manifestFile = supplied ?? childPath(dir, 'evidence_manifest.json');
+    const executes = parallel.length + serial.length > 0;
+    const time = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
+    const existing = executes && fs.existsSync(manifestFile) ? loadManifest(manifestFile, [root]) : undefined;
+    const previousTime = existing && time(manifestFile);
+    const previousPngs = new Map(existing?.screens
+        .filter((s) => fs.existsSync(s.path))
+        .map((s) => [s.path, { time: time(s.path), hash: sha256Hex(fs.readFileSync(s.path)) }]));
+    let floor = 0n;
+    if (executes) {
+        const stamp = childPath(dir, '.capture-floor-' + createRunId());
+        fs.writeFileSync(stamp, '', { flag: 'wx' });
+        try {
+            floor = time(stamp);
+        }
+        finally {
+            fs.unlinkSync(stamp);
+        }
+    }
+    await runLanes(parallel, serial, root, dir, max, signal);
+    const synth = prior &&
+        active &&
+        !retained.length &&
+        !parallel.length &&
+        !serial.length &&
+        probeKeys.every((p) => !panels.includes(p) || cachedProbes.includes(p)) &&
+        (!supplied || !!(lanes.parallel.length + lanes.serial.length));
+    let manifest = synth
+        ? { schema_version: '2.0', tier: prior.tier, generated_at: new Date().toISOString(), screens: [] }
+        : loadManifest(manifestFile, [root]);
+    if (executes) {
+        const stamp = time(manifestFile);
+        const refreshed = existing &&
+            ((manifest.run_id && manifest.run_id !== existing.run_id) ||
+                manifest.generated_at !== existing.generated_at);
+        if (!refreshed && (stamp < floor || (previousTime !== undefined && stamp <= previousTime)))
+            throw new Error('Fixture did not refresh manifest');
+        for (const screen of manifest.screens) {
+            const old = previousPngs.get(screen.path);
+            const hash = sha256Hex(fs.readFileSync(screen.path));
+            const mtime = time(screen.path);
+            if (!(old && old.hash !== hash) && !(mtime >= floor && (!old || mtime > old.time)))
+                throw new Error('Fixture did not refresh PNG: ' + screen.screen_id);
+        }
+    }
+    if (active && prior) {
+        const refreshed = manifest.screens.filter((s) => pruned.includes(s.screen_id) &&
+            sha256Hex(fs.readFileSync(s.path)) !== cache?.screen_hashes[s.screen_id]);
+        cachedProbes = cachedProbes.filter((p) => !refreshed.length && !manifest[reports[p]]);
+        manifest = mergePrunedManifest(prior, manifest, pruned, cachedProbes);
+    }
+    const present = new Set(manifest.screens.map((s) => s.screen_id));
+    for (const id of ids ?? (cache ? declared : expected)) {
+        if (!present.has(id))
+            throw new Error('Missing retained/declared screen: ' + id);
+    }
+    if (!present.size)
+        throw new Error('Empty evidence manifest');
+    const paths = manifest.screens.map((s) => s.path);
+    const sanity = checkPngSanity(paths);
+    writeJsonAtomic(childPath(dir, 'png_sanity.json'), sanity);
+    if (!sanity.ok || manifest.screens.some((s) => s.sanity?.capture_error))
+        throw new Error('Invalid capture evidence: ' + JSON.stringify(sanity));
+    const mapped = copyImages([...paths, ...(manifest.filmstrips ?? []), ...(manifest.flow_shots ?? [])], childPath(dir, 'shots'));
+    for (const s of manifest.screens)
+        s.path = mapped[s.path];
+    for (const k of ['flow_shots', 'filmstrips'])
+        if (manifest[k])
+            manifest[k] = manifest[k].map((p) => mapped[p]);
+    copyProbeReports(manifest, dir, mapped);
+    const screenHashes = hashes(manifest), diff = compareRounds(prior ? byId(prior) : {}, byId(manifest), expected);
+    const cached = manifest.screens
+        .filter((s) => s.carried_forward &&
+        pruned.includes(s.screen_id) &&
+        screenHashes[s.screen_id] === cache?.screen_hashes[s.screen_id])
+        .map((s) => s.screen_id);
+    const fresh = manifest.screens.filter((s) => !cached.includes(s.screen_id));
+    const aliases = Object.fromEntries(fresh.map((s, i) => [s.screen_id, 'screen-' + (i + 1)]));
+    const slices = buildSemanticSlices(fresh.map((s) => ({ ...s, screen_id: aliases[s.screen_id] })), sliceSize).map(({ slice_id, screen_ids }) => ({ slice_id, screen_ids }));
+    const run_id = createRunId(), neutral = childPath(fs.realpathSync.native(os.tmpdir()), 'frontbuild-visual-' + run_id);
+    const capturedWorkspace = captureWorkspaceSnapshot(root);
+    const state = {
+        capture_workspace_snapshot: capturedWorkspace,
+        capture_workspace_sha: sha256Hex(JSON.stringify(capturedWorkspace)),
+        capture_head: revision(root),
+        round_index: n,
+        run_id,
+        manifest,
+        step: 'beat1',
+        panels,
+        anchor,
+        style_anchor_sha256: anchorHash,
+        neutral_dir: neutral,
+        slices,
+        aliases,
+        cached_ids: cached,
+        cached_probes: cachedProbes,
+        cache,
+        screen_hashes: screenHashes,
+        diff,
+        changed_files: changed,
+        artifact_dir: input.artifact_dir ? path.resolve(root, input.artifact_dir) : dir,
+    };
+    fs.mkdirSync(neutral, { mode: 0o700 });
+    try {
+        fresh.forEach((s, i) => fs.copyFileSync(s.path, childPath(neutral, 'image-' + (i + 1) + '.png')));
+        const tasks = panels.includes('P2')
+            ? slices.map((slice) => packet('p2_blind', 'P2', 'p2_blind_phase1', {
+                slice_id: slice.slice_id,
+                screens: blindScreens(state, slice, true),
+            }))
+            : [];
+        for (const p of probeKeys.filter((p) => panels.includes(p) && !cachedProbes.includes(p))) {
+            const report = manifest[reports[p]];
+            if (!report)
+                throw new Error('Missing ' + p + ' evidence report');
+            tasks.push(packet(p.toLowerCase(), p, probeSchemas[p], {
+                evidence: readJson(report),
+                screens: manifest.screens,
+                images: p === 'P4' ? manifest.filmstrips : p === 'P5' ? manifest.flow_shots : [],
+            }));
+        }
+        writeJsonAtomic(childPath(dir, 'evidence_manifest.json'), manifest);
+        writeJsonAtomic(childPath(dir, 'pixel_diff.json'), diff);
+        state.pending_tasks = tasks;
+        writeJsonAtomic(statePath, state);
+        session.round_index = n;
+        delete session.archived_round;
+        saveSession(session);
+        if (oldState)
+            cleanNeutral(oldState);
+        return { run_id, round_index: n, tasks, next_action: 'beat1' };
+    }
+    catch (e) {
+        cleanNeutral(state);
+        throw e;
+    }
+}

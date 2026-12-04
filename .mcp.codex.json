@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "frontbuild": {
+      "command": "node",
+      "args": [
+        "./bin/run-node.cjs",
+        "./dist/mcp/server.js"
+      ],
+      "cwd": "."
+    }
+  }
+}

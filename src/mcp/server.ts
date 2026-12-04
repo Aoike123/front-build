@@ -1,0 +1,92 @@
+import { FrameReader, encodeFrame, type Frame } from './protocol.js';
+import { tools, callTool, InvalidToolInput } from './tools.js';
+const reader = new FrameReader(),
+  pending = new Map<string | number, AbortController>();
+const active = new Set<Promise<unknown>>();
+let closing = false;
+const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+async function handle(frame: Frame) {
+  const send = (id: unknown, result: unknown) =>
+    process.stdout.write(encodeFrame({ jsonrpc: '2.0', id, result }, frame.framing));
+  const error = (id: unknown, code: number, message: string) =>
+    process.stdout.write(encodeFrame({ jsonrpc: '2.0', id, error: { code, message } }, frame.framing));
+  let req;
+  try {
+    req = JSON.parse(frame.body);
+  } catch {
+    return error(null, -32700, 'Parse error');
+  }
+  if (
+    !req ||
+    req.jsonrpc !== '2.0' ||
+    typeof req.method !== 'string' ||
+    (Object.hasOwn(req, 'id') && typeof req.id !== 'string' && typeof req.id !== 'number')
+  )
+    return error(null, -32600, 'Invalid Request');
+  if (!Object.hasOwn(req, 'id')) {
+    if (req.method === 'notifications/cancelled') pending.get(req.params?.requestId)?.abort();
+    return;
+  }
+  const { id, method, params } = req;
+  switch (method) {
+    case 'initialize':
+      return send(id, {
+        protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
+        capabilities: { tools: {} },
+        serverInfo: { name: 'frontbuild', version: '2.1.0' },
+      });
+    case 'ping':
+      return send(id, {});
+    case 'tools/list':
+      return send(id, { tools });
+    case 'tools/call': {
+      if (typeof params?.name !== 'string' || pending.has(id)) return error(id, -32602, 'Invalid tool call');
+      const ctl = new AbortController();
+      pending.set(id, ctl);
+      try {
+        const value = await callTool(params.name, params.arguments ?? {}, ctl.signal);
+        const isError = !!value && typeof value === 'object' && 'error' in value;
+        return send(id, { content: [{ type: 'text', text: JSON.stringify(value) }], isError });
+      } catch (e) {
+        if (e instanceof InvalidToolInput) return error(id, -32602, e.message);
+        return send(id, {
+          isError: true,
+          content: [{ type: 'text', text: e instanceof Error ? e.message : String(e) }],
+        });
+      } finally {
+        pending.delete(id);
+      }
+    }
+    default:
+      return error(id, -32601, 'Method not found');
+  }
+}
+function terminate() {
+  closing = true;
+  for (const ctl of pending.values()) ctl.abort();
+  process.stdin.destroy();
+}
+process.stdout.on('error', (err) => {
+  if ((err as NodeJS.ErrnoException).code !== 'EPIPE') process.exitCode = 1;
+  terminate();
+});
+process.on('SIGTERM', terminate);
+process.on('SIGINT', terminate);
+try {
+  for await (const chunk of process.stdin) {
+    for (const frame of reader.push(Buffer.from(chunk))) {
+      const task = handle(frame).catch((e) => process.stderr.write(String(e) + '\n'));
+      active.add(task);
+      void task.finally(() => active.delete(task));
+    }
+  }
+  reader.end();
+} catch (e) {
+  if (!closing && (e as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+    process.stderr.write(String(e) + '\n');
+    process.exitCode = 1;
+  }
+} finally {
+  terminate();
+  await Promise.allSettled(active);
+}

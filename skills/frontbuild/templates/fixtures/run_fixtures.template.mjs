@@ -19,11 +19,6 @@ import {
   parseCommonArgs,
   withPreviewServer,
 } from './_shared_harness.mjs';
-import { captureStaticScreens } from './static_capture.mjs';
-import { runLifecycleProbes } from './lifecycle_probe.mjs';
-import { runMotionProbes } from './motion_probe.mjs';
-import { runFlowProbes } from './flows_probe.mjs';
-
 export async function runDualLaneFixtures(opts = {}) {
   const outDir = path.resolve(opts.outDir || '.frontbuild/round-evidence');
   const enabled = new Set(opts.panels || ['P1', 'P2']);
@@ -32,19 +27,18 @@ export async function runDualLaneFixtures(opts = {}) {
   }
   const concurrency = clampConcurrency(opts.concurrency === undefined ? defaultConcurrency() : opts.concurrency);
   const runId = createRunId();
-  const runners = {
-    captureStaticScreens: (opts.runners && opts.runners.captureStaticScreens) || captureStaticScreens,
-    runLifecycleProbes: (opts.runners && opts.runners.runLifecycleProbes) || runLifecycleProbes,
-    runMotionProbes: (opts.runners && opts.runners.runMotionProbes) || runMotionProbes,
-    runFlowProbes: (opts.runners && opts.runners.runFlowProbes) || runFlowProbes,
-  };
-
   fs.mkdirSync(outDir, { recursive: true });
   const startedAt = Date.now();
   const needStatic = enabled.has('P1') || enabled.has('P2');
   const needP3 = enabled.has('P3');
   const needP5 = enabled.has('P5');
   const needP4 = enabled.has('P4');
+
+  const runners = { ...opts.runners };
+  if (needStatic) runners.captureStaticScreens ??= (await import('./static_capture.mjs')).captureStaticScreens;
+  if (needP3) runners.runLifecycleProbes ??= (await import('./lifecycle_probe.mjs')).runLifecycleProbes;
+  if (needP4) runners.runMotionProbes ??= (await import('./motion_probe.mjs')).runMotionProbes;
+  if (needP5) runners.runFlowProbes ??= (await import('./flows_probe.mjs')).runFlowProbes;
 
   // Lane A: Concurrent I/O pool across isolated BrowserContexts
   const fixtureOptions = {

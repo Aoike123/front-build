@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "front-build",
   "displayName": "Front Build",
-  "version": "2.0.0",
-  "description": "单入口商业旗舰级前端 UI/UX 打造与多轮冷启动盲审直装包：支持 audit/polish/new/resume/spot/anchor 快捷后缀分路、前置风格铆钉、OpenSpec 活规格增量流、Tier 0/1/2 双泳道并发夹具与纯 Python 3 确定性算分/像素 Diff/图文报告引擎。",
+  "version": "2.1.0",
+  "description": "纯 TypeScript 双层 MCP × Workflow 前端 UI/UX 打造与冷启动盲审包：全自然语言零命令记忆，支持全新项目梳理选卡（frontbuild_anchor）、OpenSpec 活规格增量流、Tier 0/1/2 双泳道并发夹具与确定性算分/像素 Diff/图文报告引擎。",
   "author": {
     "name": "Aoike123",
     "url": "https://github.com/Aoike123"
@@ -22,12 +22,13 @@
     "blind-audit",
     "visual-regression",
     "openspec",
-    "impeccable"
+    "impeccable",
+    "mcp"
   ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "frontbuild polish --auto 对当前前端做一轮极速精修与冷启动双盲评审",
-    "frontbuild new 为这个前端项目先打风格铆钉选卡，再制作并打磨到商用品质",
-    "frontbuild audit +p3 对当前页面做一轮只读纯盲审体检并输出图文报告"
+    "用 frontbuild 帮我优化当前前端页面的视觉层次和交互细节，直接跑完达标再告诉我",
+    "用 frontbuild 从零规划并打造一个新前端项目，先帮我梳理产品目标再选风格卡片",
+    "用 frontbuild 帮我做一轮只读实机盲审体检（顺便测下弹窗交互与无障碍），只出图文报告别改代码"
   ]
 }

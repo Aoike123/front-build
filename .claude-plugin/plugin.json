@@ -2,21 +2,25 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "front-build",
   "displayName": "Front Build",
-  "version": "2.0.0",
-  "description": "Single-entry commercial-grade frontend UI/UX building with fast mode routing (audit/polish/new/resume/spot/anchor), style riveting, tiered dual-lane fixture capture, cold-start blind auditing, and OpenSpec-fused baseline archiving.",
+  "version": "2.1.0",
+  "description": "Zero-dependency TypeScript dual-layer MCP + Workflow frontend UI/UX builder: natural-language intent routing, dedicated greenfield product brief & style riveting (frontbuild_anchor), tiered dual-lane fixture capture, cold-start blind auditing, and OpenSpec baseline archiving.",
   "author": {
     "name": "Aoike123",
     "url": "https://github.com/Aoike123"
   },
   "homepage": "https://github.com/Aoike123/front-build",
-  "repository": "https://github.com/Aoike123/front-build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aoike123/front-build"
+  },
   "license": "MIT",
   "keywords": [
     "claude-code",
     "frontbuild",
     "ui-ux",
     "blind-audit",
-    "design-system"
+    "design-system",
+    "mcp"
   ],
   "skills": "./skills/"
 }

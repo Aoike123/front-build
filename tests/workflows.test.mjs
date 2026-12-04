@@ -1,0 +1,568 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import { session, roundDir } from '../dist/workflows/session.js';
+import { anchor } from '../dist/workflows/anchor.js';
+import { capture, formatLaneCommands } from '../dist/workflows/capture.js';
+import { judge } from '../dist/workflows/judge.js';
+import { fixGate } from '../dist/workflows/fix-gate.js';
+import { finish } from '../dist/workflows/finish.js';
+import { writeJsonAtomic, readJson, sha256Hex } from '../dist/engine/fs-utils.js';
+const samples = [
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNgZGL+9fcEAAXTAsa9rLB0AAAAAElFTkSuQmCC',
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNgYmL+9fcEAAXZAscvic93AAAAAElFTkSuQmCC',
+].map((s) => Buffer.from(s, 'base64'));
+
+function project(t, opts = {}) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild test ')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = { project_root: root, change_id: 'example' };
+  const { session: state } = session({ ...base, action: 'start', mode: 'polish', ...opts });
+  return { root, base, state, p: (n) => path.join(root, n), round: (n) => roundDir(state, n) };
+}
+const charter = 'Quiet editorial surfaces.\n\nUse #abc as an accent.\n';
+const shot = (id, p) => ({
+  screen_id: id,
+  path: p,
+  shell: 'web',
+  domain: 'home',
+  theme: 'light',
+  viewport: '2x1',
+  source_paths: ['src/' + id + '.ts'],
+});
+function evidence(ctx, screens, extra = {}) {
+  writeJsonAtomic(ctx.p('manifest.json'), {
+    schema_version: '2.0',
+    generated_at: 'today',
+    tier: 'tier0',
+    screens,
+    ...extra,
+  });
+}
+function verdict(id) {
+  return {
+    screen_id: id,
+    d1_restraint: 10,
+    d2_craft: 10,
+    d3_parity: 10,
+    d4_ergonomics: 10,
+    d5_micro: 10,
+    zones_inspected: { main: 'ok' },
+    flaws: [],
+    strengths: ['contrast'],
+    cited_rules: ['craft-floor'],
+    cap_triggered: false,
+  };
+}
+async function auditP1(ctx) {
+  await anchor({ ...ctx.base, action: 'freeze', style_anchor_md: charter });
+  const first = await capture({ ...ctx.base, manifest_path: 'manifest.json', enabled_panels: ['P1'] });
+  const scope = { ...ctx.base, run_id: first.run_id };
+  judge({ ...scope, step: 'beat1' });
+  const trace = judge({ ...scope, step: 'trace', p2_traced: [] });
+  return judge({
+    ...scope,
+    step: 'finalize',
+    p1_slices: trace.tasks.map((task) => ({
+      slice_id: task.payload.slice_id,
+      screens: task.payload.screens.map((s) => verdict(s.screen_id)),
+      cross_screen_notes: [],
+      rubrics_loaded: task.rubric_paths,
+    })),
+  });
+}
+test('anchor protects pre-existing dirty PRODUCT and DESIGN before publishing any files', async (t) => {
+  const ctx = project(t);
+  execFileSync('git', ['-C', ctx.root, 'init', '-q']);
+  for (const f of ['PRODUCT.md', 'DESIGN.md']) fs.writeFileSync(ctx.p(f), 'existing edits');
+  const base = { ...ctx.base, change_id: 'protected' };
+  session({ ...base, action: 'start' });
+  await assert.rejects(
+    anchor({ ...base, action: 'brief', brief: 'replacement' }),
+    /Protected dirty document/,
+  );
+  await assert.rejects(
+    anchor({ ...base, action: 'freeze', design_md: 'replacement', style_anchor_md: charter }),
+    /Protected dirty document/,
+  );
+  for (const f of ['PRODUCT.md', 'DESIGN.md'])
+    assert.equal(fs.readFileSync(ctx.p(f), 'utf8'), 'existing edits');
+  assert.equal(fs.existsSync(ctx.p('.frontbuild/baseline/style_anchor.md')), false);
+});
+
+test('archive requires a finished hash-bound audit and protects untouched non-Git files after final gates', async (t) => {
+  const ctx = project(t, {
+    final_gate_cmds: [[process.execPath, '-e', 'require("fs").writeFileSync("outside.txt","clobbered")']],
+  });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  fs.writeFileSync(ctx.p('outside.txt'), 'pre-existing');
+  evidence(ctx, [shot('s', 's.png')]);
+  const archive = { ...ctx.base, action: 'archive' };
+  fs.mkdirSync(ctx.round(1), { recursive: true });
+  await assert.rejects(finish(archive), /scorecard/);
+  await auditP1(ctx);
+  const file = (name) => path.join(ctx.round(1), name + '.json');
+  const cache = readJson(file('verdict_cache'));
+  fs.unlinkSync(file('verdict_cache'));
+  await assert.rejects(finish(archive), /verdict_cache/);
+  writeJsonAtomic(file('verdict_cache'), cache);
+  const state = readJson(file('round_state'));
+  writeJsonAtomic(file('round_state'), { ...state, step: 'trace' });
+  await assert.rejects(finish(archive), /completed audit/);
+  writeJsonAtomic(file('round_state'), state);
+  const card = readJson(file('scorecard'));
+  for (const key of ['product_p0', 'fixture_p0', 'unknown_p0']) {
+    writeJsonAtomic(file('scorecard'), { ...card, [key]: 1 });
+    await assert.rejects(finish(archive), /unresolved P0/);
+  }
+  writeJsonAtomic(file('scorecard'), card);
+  fs.writeFileSync(state.manifest.screens[0].path, samples[1]);
+  await assert.rejects(finish(archive), /differs from audit/);
+  fs.writeFileSync(state.manifest.screens[0].path, samples[0]);
+  await assert.rejects(finish({ ...archive, run_final_gate: true }), /Final gate modified workspace/);
+  assert.equal(fs.existsSync(ctx.p('.frontbuild/baseline/spec.md')), false);
+});
+
+test('greenfield brief, design search, lint-before-freeze and resumable session', async (t) => {
+  const { base, p } = project(t);
+  assert.equal(session({ ...base, action: 'status' }).next_action, 'anchor');
+  await anchor({ ...base, action: 'brief', brief: { users: 'editors', tasks: ['publish'] } });
+  assert.match(fs.readFileSync(p('PRODUCT.md'), 'utf8'), /editors/);
+  const design = await anchor({
+    ...base,
+    action: 'design_search',
+    query: 'serif heading',
+    domain: 'typography',
+  });
+  assert.ok(design.result.results.length);
+  await assert.rejects(
+    anchor({ ...base, action: 'freeze', style_anchor_md: 'src/editor.ts', design_md: 'bad' }),
+    /Invalid style/,
+  );
+  assert.equal(fs.existsSync(p('DESIGN.md')), false);
+  await anchor({ ...base, action: 'freeze', style_anchor_md: charter, design_md: 'Editorial direction' });
+  assert.equal(fs.readFileSync(p('.frontbuild/baseline/style_anchor.md'), 'utf8'), charter);
+  assert.equal(session({ ...base, action: 'start', mode: 'resume' }).next_action, 'capture');
+});
+test('end-to-end blind audit validates receipts, coverage, frozen trace, scoped facts, carries cache and archives', async (t) => {
+  const ctx = project(t, { panels: ['P1', 'P2', 'P3'], auto: true }),
+    { p, base } = ctx;
+  await anchor({ ...base, action: 'freeze', style_anchor_md: charter });
+  fs.writeFileSync(p('s.png'), samples[0]);
+  const sid = 'Private-screen',
+    s = shot(sid, 's.png');
+  s.mapped_lifecycle_probes = ['modal'];
+  writeJsonAtomic(p('probe.json'), { probes: [{ probe_id: 'modal', mapped_screens: [sid] }] });
+  evidence(ctx, [s], { lifecycle_report: 'probe.json' });
+  const first = await capture({ ...base, manifest_path: 'manifest.json' }),
+    scope = { ...base, run_id: first.run_id };
+  const blind = first.tasks.find((t) => t.kind === 'p2_blind'),
+    probe = first.tasks.find((t) => t.kind === 'p3');
+  assert.equal(JSON.stringify(blind).includes(sid), false);
+  assert.equal(JSON.stringify(blind).includes(ctx.root), false);
+  assert.ok(!JSON.stringify(blind.schema).includes('"$ref"'));
+  assert.equal(blind.payload.screens[0].screen_id, 'screen-1');
+  const neutral = path.dirname(blind.payload.screens[0].image);
+  t.after(() => fs.rmSync(neutral, { recursive: true, force: true }));
+  const ids = ['screen-1'],
+    slice_id = blind.payload.slice_id;
+  const defects = ['fixture', 'false_positive', 'product'].map((kind, i) => ({
+    defect_id: 'D' + i,
+    severity: 'P2',
+    screen_ids: ids,
+    zone: 'header',
+    summary: kind + ' observation proposal.md 8.25 / 10 user requested',
+    visual_evidence: 'clipped',
+    rule_tag: 'spacing',
+  }));
+  const phase = {
+    slice_id,
+    screen_verdicts: [{ screen_id: ids[0], micro_score: 10, status: 'pass', summary: 'clean' }],
+    defects,
+    rubrics_loaded: blind.rubric_paths,
+  };
+  const life = {
+    dimension_score: 10,
+    probe_results: [
+      {
+        probe_id: 'modal',
+        status: 'PASS',
+        mapped_screens: [sid],
+        score: 10,
+        notes: 'private probe narrative 8/10',
+      },
+    ],
+    issues: [],
+    rubrics_loaded: probe.rubric_paths,
+  };
+  const beat = { ...scope, step: 'beat1', p2: [phase], p3: life };
+  assert.throws(() => judge({ ...beat, p2: [{ ...phase, rubrics_loaded: ['unrelated'] }] }), /receipt/);
+  assert.throws(
+    () =>
+      judge({
+        ...beat,
+        p2: [{ ...phase, screen_verdicts: [{ ...phase.screen_verdicts[0], screen_id: sid }] }],
+      }),
+    /coverage/,
+  );
+  const tasks = judge(beat).tasks;
+  assert.equal(tasks[0].payload.defects[0].screen_ids[0], sid);
+  const traced = tasks[0].payload.defects.map(({ visual_evidence, ...d }, i) => ({
+    ...d,
+    origin: ['fixture', 'false_positive', 'product'][i],
+    file_line: 'src/card.ts:8',
+    fix_hint: 'inspected',
+  }));
+  const trace = { ...scope, step: 'trace', p2_traced: [{ slice_id, traced_defects: traced }] };
+  const bad = structuredClone(trace);
+  bad.p2_traced[0].traced_defects[1].fix_hint = '';
+  assert.throws(() => judge(bad), /false_positive/);
+  bad.p2_traced[0].traced_defects[0].severity = 'P0';
+  assert.throws(() => judge(bad), /Frozen/);
+  fs.writeFileSync(p('change.txt'), 'source moved');
+  assert.throws(() => judge(trace), /Trace evidence changed/);
+  fs.unlinkSync(p('change.txt'));
+  judge(beat);
+  const visual = judge(trace).tasks[0];
+  assert.equal(visual.payload.style_anchor, charter);
+  assert.match(JSON.stringify(visual.payload.facts), /product observation/);
+  assert.doesNotMatch(
+    JSON.stringify(visual.payload.facts),
+    /proposal|8\.25|user requested|private probe narrative|notes/,
+  );
+  assert.deepEqual(
+    visual.payload.facts.find((f) => f.probe_id === 'modal'),
+    { probe_id: 'modal', status: 'PASS', screen_ids: ['screen-1'] },
+  );
+  assert.doesNotMatch(
+    JSON.stringify(visual.payload),
+    /Private-screen|fixture observation|false_positive observation|src\/card|file_line/,
+  );
+  const card = judge({
+    ...scope,
+    step: 'finalize',
+    p1_slices: [
+      { slice_id, screens: [verdict(ids[0])], cross_screen_notes: [], rubrics_loaded: visual.rubric_paths },
+    ],
+    calibration: {
+      adjustments: [{ screen_id: 'screen-1', delta: 0, reason: 'consistent' }],
+      cross_shell_findings: [],
+      parity_summary: 'consistent',
+    },
+  });
+  assert.equal(card.next_action, 'archive');
+  assert.equal(card.scorecard.screens[0].screen_id, sid);
+  assert.equal(card.scorecard.false_positive_count, 1);
+  assert.match(fs.readFileSync(card.report_path, 'utf8'), /Dismissed False Positives/);
+  assert.equal(fs.existsSync(neutral), false);
+  assert.ok(fs.existsSync(card.artifact_path));
+  const second = await capture({
+    ...base,
+    round_index: 2,
+    declared_screens: [sid],
+    changed_files: [],
+    fixture_lanes: {
+      parallel: [{ panels: ['P1', 'P2'], cmd: [process.execPath, '-e', 'process.exit(99)'] }],
+      serial: [],
+    },
+  });
+  assert.deepEqual(second.tasks, []);
+  const r2 = { ...base, round_index: 2, run_id: second.run_id };
+  judge({ ...r2, step: 'beat1', p2: [] });
+  judge({ ...r2, step: 'trace', p2_traced: [] });
+  const final = judge({ ...r2, step: 'finalize', p1_slices: [] });
+  assert.equal(final.scorecard.screens[0].carried_forward, true);
+  // Current changes invalidate probe reuse even for a previously pruned screen.
+  await assert.rejects(
+    capture({
+      ...base,
+      round_index: 3,
+      changed_files: ['fixtures/custom.ts'],
+      declared_screens: [sid, 'new'],
+      manifest_path: 'manifest.json',
+    }),
+    /Missing retained/,
+  );
+  evidence(ctx, [s]);
+  await assert.rejects(
+    capture({
+      ...base,
+      round_index: 3,
+      changed_files: ['fixtures/custom.ts'],
+      manifest_path: 'manifest.json',
+    }),
+    /Missing P3/,
+  );
+  const archived = await finish({ ...base, action: 'archive', run_final_gate: true });
+  assert.ok(fs.existsSync(path.join(archived.baseline_dir, 'spec.md')));
+  assert.equal(fs.existsSync(ctx.round(1)), false);
+});
+test('a non-Git fix gate verifies actual owned diffs and checkpoints complete gates', async (t) => {
+  const { base, p } = project(t, { fast_gate_cmds: [[process.execPath, '-e', 'process.exit(0)']] });
+  fs.writeFileSync(p('existing'), 'before');
+  const prepare = { ...base, action: 'prepare', wave_b: [{ worker_id: 'A', owned_files: ['existing'] }] };
+  await assert.rejects(
+    fixGate({ ...prepare, wave_a: { worker_id: 'B', owned_files: ['existing'] } }),
+    /Overlapping/,
+  );
+  await assert.rejects(
+    fixGate({ ...prepare, wave_b: [{ worker_id: 'C', owned_files: ['theme.css'] }] }),
+    /shared/,
+  );
+  await fixGate(prepare);
+  fs.writeFileSync(p('existing'), 'after');
+  const result = {
+    worker_id: 'A',
+    status: 'done',
+    files_changed: ['existing'],
+    defects_addressed: [],
+    spec_items_addressed: [],
+    notes: 'ok',
+  };
+  await assert.rejects(
+    fixGate({ ...base, action: 'verify', results: [{ ...result, files_changed: [] }] }),
+    /disagrees/,
+  );
+  const verify = { ...base, action: 'verify', results: [result] };
+  await fixGate(verify);
+  assert.equal((await fixGate(verify)).cached, true);
+  fs.writeFileSync(p('existing'), 'drift');
+  await assert.rejects(fixGate(verify), /Checkpoint/);
+});
+test('post-fast-gate unowned edits are detected even after worker verification succeeds', async (t) => {
+  const { base, p, round } = project(t, {
+    fast_gate_cmds: [[process.execPath, '-e', 'require("fs").writeFileSync("outside","changed")']],
+  });
+  await fixGate({ ...base, action: 'prepare', wave_b: [{ worker_id: 'A', owned_files: ['owned'] }] });
+  fs.writeFileSync(p('owned'), 'done');
+  await assert.rejects(
+    fixGate({
+      ...base,
+      action: 'verify',
+      results: [
+        {
+          worker_id: 'A',
+          status: 'done',
+          files_changed: ['owned'],
+          defects_addressed: [],
+          spec_items_addressed: [],
+          notes: '',
+        },
+      ],
+    }),
+    /Dirty protection/,
+  );
+  assert.equal(fs.existsSync(path.join(round(1), 'fix_checkpoint.json')), false);
+});
+test('spot verification rejects a new manifest pointing to stale pixels and preserves before images', async (t) => {
+  const ctx = project(t),
+    { p, base } = ctx;
+  fs.writeFileSync(p('s.png'), samples[0]);
+  evidence(ctx, [{ ...shot('ready', 's.png'), sanity: { state_ready: false } }]);
+  await auditP1(ctx);
+  await assert.rejects(finish({ ...base, action: 'archive' }), /Unresolved blocker/);
+  fs.copyFileSync(p('manifest.json'), p('after.json'));
+  fs.utimesSync(p('s.png'), new Date(0), new Date(0));
+  const update =
+    'const fs=require("fs"),m=JSON.parse(fs.readFileSync("after.json"));m.run_id=require("crypto").randomUUID();fs.writeFileSync("after.json",JSON.stringify(m));';
+  const args = {
+    ...base,
+    action: 'spot_verify',
+    screen_ids: ['ready'],
+    before_manifest: 'manifest.json',
+    after_manifest: 'after.json',
+  };
+  const cmd = (code) => [process.execPath, '-e', code, '--'];
+  await assert.rejects(finish({ ...args, capture_cmd: cmd(update) }), /refresh after PNG/);
+  const final = await finish({
+    ...args,
+    capture_cmd: cmd(
+      update + 'fs.writeFileSync("s.png",Buffer.from("' + samples[1].toString('base64') + '","base64"));',
+    ),
+  });
+  assert.deepEqual(fs.readFileSync(final.pairs[0].before), samples[0]);
+  assert.deepEqual(fs.readFileSync(final.pairs[0].after), samples[1]);
+  assert.match(fs.readFileSync(final.report_path, 'utf8'), /Before/);
+  const receipt = readJson(path.join(ctx.round(1), 'spot-verify/verified.json'));
+  assert.equal(receipt.round_index, 1);
+  assert.equal(receipt.screens.ready.sha256, sha256Hex(samples[1]));
+  assert.ok(Number.isFinite(Date.parse(receipt.verified_at)));
+  fs.writeFileSync(receipt.screens.ready.path, samples[0]);
+  await assert.rejects(finish({ ...base, action: 'archive' }), /Invalid spot verification receipt/);
+  fs.writeFileSync(receipt.screens.ready.path, samples[1]);
+  const archived = await finish({ ...base, action: 'archive' });
+  const published = readJson(path.join(archived.baseline_dir, 'evidence_manifest.json')).screens[0];
+  assert.deepEqual(fs.readFileSync(path.join(archived.baseline_dir, published.path)), samples[1]);
+  await assert.rejects(finish({ ...args, screen_ids: ['x;bad'] }), /Invalid screen/);
+});
+test('fixture commands preserve quoted spaces, enforce only-ID grammar and order the two lanes', async (t) => {
+  const ctx = project(t, { panels: ['P2'] }),
+    { p, base } = ctx;
+  await anchor({ ...base, action: 'freeze', style_anchor_md: charter });
+  fs.writeFileSync(p('s.png'), samples[0]);
+  evidence(ctx, [shot('s', 's.png')]);
+  assert.throws(
+    () => formatLaneCommands(['capture {only_flag}'], ['P2'], ctx.root, true, ['bad id'], []),
+    /Invalid screen/,
+  );
+  assert.deepEqual(
+    formatLaneCommands([['cap', 'some path', '{only_flag}']], ['P2'], ctx.root, true, ['s'], []),
+    [['cap', 'some path', '--only', 's']],
+  );
+  const script = p('lane helper.cjs');
+  fs.writeFileSync(
+    script,
+    'const fs=require("fs"),p=require("path"); if(process.argv[2]!==process.env.FRONTBUILD_ROUND_DIR || process.argv[3]!=="two  spaces")process.exit(6);fs.writeFileSync(p.join(process.argv[2],process.argv[4]),"ok");',
+  );
+  const parallel = [
+    '"' + process.execPath + '" "' + script + '" "{round_dir}" "two  spaces" first',
+    [process.execPath, script, '{round_dir}', 'two  spaces', 'second'],
+  ];
+  const serial = [
+    [
+      process.execPath,
+      '-e',
+      'const fs=require("fs"),path=require("path");for(const n of ["first","second"])fs.accessSync(path.join(process.env.FRONTBUILD_ROUND_DIR,n));for(const f of ["manifest.json","s.png"])fs.writeFileSync(f,fs.readFileSync(f))',
+    ],
+  ];
+  const cap = await capture({
+    ...base,
+    manifest_path: 'manifest.json',
+    fixture_lanes: { parallel, serial },
+    max_concurrency: 9,
+  });
+  const nothing = [process.execPath, '-e', 'process.exit(0)'];
+  const retry = { ...base, round_index: 1, manifest_path: 'manifest.json' };
+  await assert.rejects(
+    capture({ ...retry, fixture_lanes: { parallel: [nothing], serial: [] } }),
+    /refresh manifest/,
+  );
+  const refreshManifest = [
+    process.execPath,
+    '-e',
+    'const fs=require("fs"),m=JSON.parse(fs.readFileSync("manifest.json"));m.run_id=require("crypto").randomUUID();fs.writeFileSync("manifest.json",JSON.stringify(m))',
+  ];
+  await assert.rejects(
+    capture({ ...retry, fixture_lanes: { parallel: [], serial: [refreshManifest] } }),
+    /refresh PNG/,
+  );
+  const neutral = path.dirname(cap.tasks[0].payload.screens[0].image);
+  t.after(() => fs.rmSync(neutral, { recursive: true, force: true }));
+});
+
+test('bundled launcher drives concept seeds and visual picker with screenshot fallback', async (t) => {
+  const { base, p } = project(t),
+    win = process.platform === 'win32';
+  const stub = p(win ? 'test-engine.cmd' : 'test-engine'),
+    impl = p('test-engine.cjs');
+  fs.writeFileSync(
+    impl,
+    [
+      'const fs=require("node:fs"),path=require("node:path"),[cmd,...args]=process.argv.slice(2);',
+      'if(cmd==="concept-seed")console.log(args.join(" "));',
+      'else if(cmd==="shot"){const out=args[args.indexOf("--out")+1];fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,"desktop.png"),Buffer.from(' +
+        JSON.stringify(samples[0].toString('base64')) +
+        ',"base64"));}',
+      'else if(cmd==="serve-question"){if(fs.existsSync("force-fallback"))process.exit(Number(fs.readFileSync("force-fallback")));if(args[0]==="--start")console.log("URL http://localhost:9876 KEY pick");else if(args.join(" ")==="--wait --key pick"){if(!fs.existsSync("poll")){fs.writeFileSync("poll","");process.exit(3)}console.log("ANSWER "+JSON.stringify({optionId:fs.existsSync("reroll")?"reroll":"option-a"}))}else process.exit(1)}',
+      'else process.exit(1);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    stub,
+    win
+      ? '@echo off\r\n"' + process.execPath + '" "%~dp0test-engine.cjs" %*\r\n'
+      : '#!/bin/sh\nexec node "$(dirname "$0")/test-engine.cjs" "$@"\n',
+    { mode: 0o755 },
+  );
+  const prior = process.env.IMPECCABLE_BIN;
+  process.env.IMPECCABLE_BIN = stub;
+  t.after(() => {
+    if (prior === undefined) delete process.env.IMPECCABLE_BIN;
+    else process.env.IMPECCABLE_BIN = prior;
+  });
+  const concept = await anchor({ ...base, action: 'concept_seed', mode: 'operate' });
+  assert.match(concept.concept, /--mode operate --scope direction/);
+  fs.mkdirSync(p('mock options'));
+  fs.writeFileSync(p('mock options/option A.html'), '<main>A</main>');
+  writeJsonAtomic(p('picker.json'), {});
+  const picker = { ...base, action: 'visual_picker', mocks_dir: 'mock options', payload_path: 'picker.json' };
+  const live = await anchor(picker);
+  assert.deepEqual(live.answer, { optionId: 'option-a' });
+  assert.equal(live.key, 'pick');
+  assert.equal(live.url, 'http://localhost:9876');
+  const started = await anchor({ ...picker, wait: false });
+  assert.equal(started.next_action, 'visual_picker');
+  fs.writeFileSync(p('reroll'), '');
+  assert.equal((await anchor({ ...base, action: 'visual_picker', key: started.key })).reroll_requested, true);
+  assert.equal(live.screenshots.length, 1);
+  for (const code of [4,5]) {
+    fs.writeFileSync(p('force-fallback'), String(code));
+    const resumed = await anchor({...base,action:'visual_picker',key:started.key});
+    assert.equal(resumed.key,started.key);
+    assert.equal(resumed.picker,'carousel');
+    assert.match(resumed.errors.join(), new RegExp('Picker exit ' + code));
+    assert.deepEqual(resumed.screenshots,started.screenshots);
+  }
+  const fallback = await anchor(picker);
+  assert.equal(fallback.picker, 'carousel');
+  assert.deepEqual(fs.readFileSync(fallback.screenshots[0]), samples[0]);
+});
+
+test('multiple visual slices can request calibration and replay the completed response', async (t) => {
+  const ctx = project(t, { panels: ['P1'], mode: 'audit' });
+  await anchor({ ...ctx.base, action: 'freeze', style_anchor_md: charter });
+  fs.writeFileSync(ctx.p('a.png'), samples[0]);
+  fs.writeFileSync(ctx.p('b.png'), samples[1]);
+  evidence(ctx, [shot('a', 'a.png'), { ...shot('b', 'b.png'), domain: 'editor' }]);
+  const cap = await capture({ ...ctx.base, manifest_path: 'manifest.json', max_per_slice: 1 });
+  const scope = { ...ctx.base, run_id: cap.run_id };
+  judge({ ...scope, step: 'beat1' });
+  const result = judge({ ...scope, step: 'trace', p2_traced: [] });
+  assert.equal(result.tasks.length, 2);
+  const resumed = session({ ...ctx.base, action: 'start', mode: 'resume' });
+  assert.deepEqual(resumed.tasks, result.tasks);
+  const final = {
+    ...scope,
+    step: 'finalize',
+    calibrate: true,
+    p1_slices: result.tasks.map((t) => ({
+      slice_id: t.payload.slice_id,
+      screens: t.payload.screens.map((s) => verdict(s.screen_id)),
+      rubrics_loaded: t.rubric_paths,
+      cross_screen_notes: [],
+    })),
+  };
+  assert.equal(judge(final).tasks[0].kind, 'p1_calibration');
+  const adjusted = {
+    ...final,
+    calibration: {
+      adjustments: [{ screen_id: 'screen-1', delta: -1, reason: 'parity' }],
+      cross_shell_findings: [],
+      parity_summary: 'paired',
+    },
+  };
+  fs.writeFileSync(ctx.p('source.ts'), 'edited after capture');
+  const complete = judge(adjusted);
+  assert.equal(complete.scorecard.stop_gate_passed, true);
+  assert.equal(complete.next_action, 'stop');
+  assert.deepEqual(judge(adjusted), complete);
+  const state = readJson(path.join(ctx.round(1), 'round_state.json'));
+  const cache = readJson(path.join(ctx.round(1), 'verdict_cache.json'));
+  assert.equal(cache.capture_workspace_sha, state.capture_workspace_sha);
+  assert.equal(cache.head, state.capture_head);
+  assert.equal(cache.reusable, false);
+  assert.deepEqual(complete.pruning_plan.pruned_screens, []);
+  const retry = await capture({
+    ...ctx.base,
+    round_index: 2,
+    changed_files: [],
+    manifest_path: 'manifest.json',
+  });
+  const state2 = readJson(path.join(ctx.round(2), 'round_state.json'));
+  t.after(() => fs.rmSync(state2.neutral_dir, { recursive: true, force: true }));
+  assert.deepEqual(state2.cached_ids, []);
+  assert.ok(retry.run_id);
+});

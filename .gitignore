@@ -7,7 +7,9 @@ Thumbs.db
 .tmp/
 .tmp-engines/
 .frontbuild/
-dist/
+node_modules/
+dist-release/
+*.tsbuildinfo
 
 # Pre-bundled local offline engine binaries (built into Release zip/tar.gz per OS by CI)
 skills/frontbuild/anchor/impeccable/scripts/bin/
