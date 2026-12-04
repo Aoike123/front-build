@@ -5,6 +5,7 @@ import { generateDesignSystem, searchDomain, searchStack } from '../engine/desig
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
 import { publishBaseline } from '../engine/spec-baseline.js';
 import { anchorPath, changeDir, inProject, projectHome, saveSession, sessionState } from './session.js';
+import { workflowState, assertAllowed } from './state.js';
 function selectedSession(input) {
     if (!input.change_id && !fs.existsSync(childPath(projectHome(input.project_root), 'active.json')))
         return undefined;
@@ -40,6 +41,9 @@ function impeccable(root, args, signal, acceptedExitCodes = [0]) {
 }
 export async function anchor(input, signal, lock = unlocked, onPickerReady) {
     const root = fs.realpathSync.native(input.project_root);
+    const session = selectedSession(input);
+    if (session)
+        assertAllowed(workflowState(session).phase, 'frontbuild_anchor', input.action);
     switch (input.action) {
         case 'brief': {
             const body = typeof input.brief === 'string'
@@ -87,7 +91,6 @@ export async function anchor(input, signal, lock = unlocked, onPickerReady) {
             publishBaseline(projectHome(root), (stage) => writeTextAtomic(childPath(stage, 'style_anchor.md'), body));
             if (design)
                 writeTextAtomic(design, input.design_md);
-            const session = selectedSession(input);
             if (session?.anchor_pending) {
                 delete session.anchor_pending;
                 saveSession(session);

@@ -247,6 +247,14 @@ test('project ticket with a dead owner remains until its child group exits', asy
   await closed;
   assert.equal((await start('second')).result.isError, false);
   assert.equal(fs.existsSync(ticket), false);
+  const live = path.join(dir, '.frontbuild', '.workflow-' + process.pid + '-' + randomUUID());
+  fs.writeFileSync(live, '');
+  assert.equal((await start('third')).result.isError, true);
+  assert.equal(fs.statSync(live).size, 0);
+  fs.unlinkSync(live);
+  fs.writeFileSync(ticket, '');
+  assert.equal((await start('third')).result.isError, false);
+  assert.equal(fs.existsSync(ticket), false);
 });
 
 test('picker sends its URL before waiting and revalidates the active change on answer', { timeout: 30000 }, async (t) => {

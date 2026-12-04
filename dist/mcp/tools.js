@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { childPath, createRunId, writeJsonAtomic, readJson, processExists, childGroupExists, workflowChildren } from '../engine/fs-utils.js';
+import { childPath, createRunId, writeJsonAtomic, processExists, childGroupExists, workflowChildren } from '../engine/fs-utils.js';
 import { validateSchema } from '../engine/schema-validator.js';
 import { session, panelSchema, projectHome } from '../workflows/session.js';
 import { anchor } from '../workflows/anchor.js';
@@ -252,7 +252,12 @@ async function withProjectLock(root, invoke) {
             if (!processExists(Number(match[1]))) {
                 let owner;
                 try {
-                    owner = readJson(other);
+                    const record = fs.readFileSync(other, 'utf8');
+                    if (record.length === 0) {
+                        fs.rmSync(other, { force: true });
+                        continue;
+                    }
+                    owner = JSON.parse(record.replace(/^\uFEFF/, ''));
                 }
                 catch (error) {
                     if (error.code === 'ENOENT')

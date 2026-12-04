@@ -285,12 +285,12 @@ test('missing mapped probes block screens and panels, including empty and partia
 test('P4 synthesizes a major product issue for an unreported reduced-motion failure', () => {
   const evidence = manifest([{ ...screen('A'), mapped_motion_probes: ['move'] }, screen('B')]);
   const p4 = { reduced_motion_pass: false, issues: [],
-    probe_results: [{ probe_id: 'move', score: 10, status: 'PASS', mapped_screens: ['A', 'B'] }] };
+    probe_results: [{ probe_id: 'move', score: 10, status: 'PASS', mapped_screens: ['B', 'outside'] }] };
   const score = () => computeRoundScore(evidence, ['P4'], [], [], null, p4);
   const card = score();
   assert.deepEqual(card.product_issues, [{ panel: 'P4', severity: 'P1', origin: 'product', rule_tag: 'RM-auto',
-    summary: 'Reduced-motion check failed', screen_ids: ['A'] }]);
-  assert.deepEqual(card.screens.map((s) => s.status), ['work', 'pass']);
+    summary: 'Reduced-motion check failed', screen_ids: ['A', 'B'] }]);
+  assert.deepEqual(card.screens.map((s) => s.status), ['work', 'work']);
   p4.issues.push({ ...card.product_issues[0], rule_tag: 'RM-1' });
   assert.equal(score().product_issues.length, 1);
 });
@@ -299,13 +299,48 @@ test('visual flaws match traced issues by screen, severity, rule and zone across
   const flaw = { severity: 'P1', rule_tag: 'R', zone: 'footer', detail: 'Text cut off' };
   const visual = [{ screens: ['A', 'B'].map((screen_id) => ({ screen_id,
     ...Object.fromEntries(DIMENSIONS.map((d) => [d, 10])),
-    flaws: screen_id === 'A' ? [flaw, { ...flaw, zone: 'header' }, { ...flaw, rule_tag: 'S' }, { ...flaw, severity: 'P2' }] : [flaw],
+    flaws: screen_id === 'A' ? [flaw, { ...flaw, zone: 'header' }, { ...flaw, rule_tag: 'S' }, { ...flaw, severity: 'P2' }] :
+      [flaw, { ...flaw, detail: 'Overlapping actions' }],
   })) }];
   const trace = [{ screen_verdicts: ['A', 'B'].map((screen_id) => ({ screen_id, status: 'pass', micro_score: 10 })),
     traced_defects: [{ ...flaw, origin: 'product', screen_ids: ['A'], summary: 'Clipped label' }] }];
   const card = computeRoundScore(manifest([screen('A'), screen('B')]), ['P1', 'P2'], visual, trace);
   assert.deepEqual(card.product_issues.filter((i) => i.panel === 'P1').map((i) => [i.screen_ids[0], i.severity, i.rule_tag, i.zone]),
-    [['A', 'P1', 'R', 'header'], ['A', 'P1', 'S', 'footer'], ['A', 'P2', 'R', 'footer'], ['B', 'P1', 'R', 'footer']]);
+    [['A', 'P1', 'R', 'header'], ['A', 'P1', 'S', 'footer'], ['A', 'P2', 'R', 'footer'], ['B', 'P1', 'R', 'footer'], ['B', 'P1', 'R', 'footer']]);
+  assert.deepEqual(card.product_issues.filter((i) => i.screen_ids.includes('B')).map((i) => i.summary), ['Text cut off', 'Overlapping actions']);
+});
+
+test('fields and schema names in each role contract exist in its output schema', () => {
+  const dir = 'skills/frontbuild/roles';
+  const book = readJson(path.join(dir, 'schemas.json'));
+  // Only these identifier spans name inputs, tools, rule tags, CSS or DOM APIs.
+  const nonOutput = {
+    '_common.md': ['output_language', 'finish'],
+    'fix_worker.md': ['owned_files', 'frontbuild'],
+    'p1_visual.md': ['polish'],
+    'p3_lifecycle.md': ['pointerdown', 'pointerup', 'body'],
+    'p4_motion.md': ['transform', 'opacity'],
+  };
+  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith('.md'))) {
+    const doc = fs.readFileSync(path.join(dir, file), 'utf8');
+    const spans = [...doc.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
+    const schemas = file === '_common.md' ? Object.keys(book.panels) : spans.filter((s) => Object.hasOwn(book.panels, s));
+    assert.ok(schemas.length, file + ' must name its output schema');
+    const names = new Set(schemas);
+    function collect(schema) {
+      for (const [key, value] of Object.entries(schema.properties ?? {})) {
+        names.add(key);
+        collect(value);
+      }
+      if (schema.items) collect(schema.items);
+      for (const value of schema.enum ?? []) names.add(value);
+    }
+    for (const name of schemas) collect(inlineSchema(book.panels[name], book));
+    for (const span of spans) {
+      const field = /^"?([a-z][a-z0-9_]*)"?(?:: (?:true|false))?$/.exec(span)?.[1];
+      if (field && !nonOutput[file]?.includes(field)) assert.ok(names.has(field), file + ': ' + field);
+    }
+  }
 });
 
 test('role schemas enforce populated evidence, Unicode lengths and known keywords at load', () => {
@@ -635,6 +670,29 @@ test('dead JSON lock owners recover even with a legacy recovery marker', (t) => 
     assert.equal(owner.pid, process.pid);
     assert.ok(owner.createdAt > 0);
   });
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('a full disk during lock release preserves the allocated owner record and still attempts unlink', async (t) => {
+  const dir = temp(t), lock = path.join(dir, '.archive.lock');
+  let held, marker, atUnlink;
+  await withArchiveLock(dir, () => {
+    held = fs.readFileSync(lock, 'utf8');
+    const unlink = fs.unlinkSync;
+    t.mock.method(fs, 'writeSync', (_fd, record, offset) => {
+      marker = { record, offset };
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    });
+    t.mock.method(fs, 'unlinkSync', (file) => {
+      if (file === lock) atUnlink = fs.readFileSync(lock, 'utf8');
+      return unlink(file);
+    });
+  });
+  assert.equal(JSON.parse(held).released, false);
+  assert.equal(JSON.parse(marker.record).released, true);
+  assert.equal(marker.offset, 0);
+  assert.equal(Buffer.byteLength(marker.record), Buffer.byteLength(held));
+  assert.equal(atUnlink, held);
   assert.equal(fs.existsSync(lock), false);
 });
 

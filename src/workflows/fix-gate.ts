@@ -107,7 +107,12 @@ export async function fixGate(input: FrontbuildFixGateInput, signal?: AbortSigna
     const assignment = sha256Hex(
       JSON.stringify([input.wave_a, input.wave_b ?? [], profile.redlines, profile.fast_gate_cmds]),
     );
-    const prior = fs.existsSync(file) ? readJson<Boundary>(file) : undefined;
+    let prior = fs.existsSync(file) ? readJson<Boundary>(file) : undefined;
+    const replacing = prior && phase === 'awaiting_fix_verify' && fs.existsSync(checkpoint);
+    if (prior && replacing) {
+      protect(prior);
+      prior = undefined;
+    }
     if (prior && prior.assignment !== assignment)
       throw new Error('Fix assignments already frozen for this round');
     const boundary = prior ?? {
@@ -119,13 +124,14 @@ export async function fixGate(input: FrontbuildFixGateInput, signal?: AbortSigna
     };
     const current = protect(boundary);
     const assignments = workers.map((worker) => ({ ...worker, output_language: session.locale ?? 'en' }));
-    if (fs.existsSync(checkpoint)) {
+    if (!replacing && fs.existsSync(checkpoint)) {
       const saved = readJson<{ binding: string; results: FixWorkerResult[] }>(checkpoint);
       if (saved.binding !== binding(boundary, current, saved.results))
         throw new Error('Checkpoint hashes changed');
       return { assignments, redlines: profile.redlines, next_action: 'capture', cached: true };
     }
     writeJsonAtomic(file, boundary);
+    if (replacing) fs.unlinkSync(checkpoint);
     return {
       assignments,
       wave_a: input.wave_a ? assignments[0] : undefined,
@@ -161,9 +167,10 @@ export async function fixGate(input: FrontbuildFixGateInput, signal?: AbortSigna
   }
   const beforeGate = verify();
   if (fs.existsSync(checkpoint)) {
-    if (readJson<{ binding: string }>(checkpoint).binding !== beforeGate)
-      throw new Error('Checkpoint hashes changed');
-    return { cached: true, next_action: 'capture' };
+    if (readJson<{ binding: string }>(checkpoint).binding === beforeGate)
+      return { cached: true, next_action: 'capture' };
+    if (phase !== 'awaiting_fix_verify') throw new Error('Checkpoint hashes changed');
+    fs.unlinkSync(checkpoint);
   }
   let bound: string;
   try {

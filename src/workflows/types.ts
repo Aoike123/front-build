@@ -326,6 +326,7 @@ export interface SessionState {
   profile: ProjectProfile;
 }
 export interface RoundState {
+  evidence_schema?: number;
   evidence_digest?: string;
   request_digest?: string;
   capture_tasks?: ReturnType<typeof import('./session.js').packet>[];

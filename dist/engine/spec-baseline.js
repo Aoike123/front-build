@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertUnlinked, canonicalPath, createRunId, childPath, readJson, sha256Hex, sourcePath, writeJsonAtomic, writeTextAtomic, writeBytesAtomic, } from './fs-utils.js';
-import { loadManifest, copyProbeReports, verifyEvidenceDigest } from './manifest.js';
+import { loadManifest, copyProbeReports, verifyEvidenceDigest, loadSpotProbeReport, probeReports } from './manifest.js';
 import { lintStyleAnchor } from './anchor-lint.js';
 import { decodePng } from './pixel-diff.js';
 import { artifactChangeDir, artifactManifestFile, artifactRoundDir, copyImages } from './report-gen.js';
@@ -163,47 +163,30 @@ export function generatedProjectPaths(root, files, previous = []) {
     }
     return [...paths].sort();
 }
-// Snapshot individual output files around the fixture invocation. A manifest at the project root
-// can share its directory with product code; only probe evidence and isolated run folders belong to it.
-export function spotOutputSnapshot(root, manifestDir, reportDir, sourceFiles, evidence) {
-    const files = new Map();
-    const runHash = evidence?.run_id && sha256Hex(JSON.stringify([evidence.run_id]));
-    const dirs = new Set([manifestDir, reportDir]);
-    // A published manifest can live separately from its run's screenshots and sidecars.
-    if (runHash && evidence)
-        for (const file of evidence.files) {
-            const parts = path.relative(root, file).split(path.sep);
+// A published manifest and its evidence can live in different directories alongside product code.
+export function spotOutputSnapshot(root, manifest, probeFiles, floor = 0n) {
+    const files = new Set([...probeFiles, ...manifest.screens.map((s) => s.path)].filter((file) => /\.png$/i.test(file)));
+    for (const report of [manifest.lifecycle_report, manifest.motion_report, manifest.flows_report])
+        if (report && /\.json$/i.test(report))
+            files.add(report);
+    const runHash = manifest.run_id && sha256Hex(JSON.stringify([manifest.run_id]));
+    if (runHash)
+        for (const screen of manifest.screens) {
+            const parts = path.relative(root, screen.path).split(path.sep);
             const i = parts.indexOf(runHash);
-            if (i >= 0)
-                dirs.add(path.join(root, ...parts.slice(0, i + 1)));
+            if (i < 0)
+                continue;
+            const dir = path.join(root, ...parts.slice(0, i + 1));
+            files.add(path.join(dir, 'evidence_manifest.json'));
+            files.add(path.join(dir, 'capture.log'));
         }
-    for (const dir of dirs) {
-        const relative = path.relative(root, dir);
-        if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative) || !fs.existsSync(dir))
-            continue;
-        const shared = !relative || [...sourceFiles].some((file) => {
-            const rel = path.relative(dir, file);
-            return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
-        });
-        for (const file of walk(dir)) {
-            if (sourceFiles.has(file))
-                continue;
-            if (shared && evidence && !evidence.files.has(file)) {
-                const parts = path.relative(dir, file).split(path.sep);
-                const localEvidence = parts.length === 1 && /(?:\.png|\.frontbuild\.json|^evidence_manifest\.json)$/i.test(parts[0]);
-                if (!localEvidence && !(runHash && parts.includes(runHash)))
-                    continue;
-            }
-            const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-            if (!stat?.isFile())
-                continue;
-            if (dir !== manifestDir && dir !== reportDir && evidence &&
-                stat.ctimeNs < evidence.floor && stat.mtimeNs < evidence.floor)
-                continue;
-            files.set(file, [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'));
-        }
+    const snapshot = new Map();
+    for (const file of files) {
+        const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+        if (stat?.isFile() && (stat.ctimeNs >= floor || stat.mtimeNs >= floor))
+            snapshot.set(file, [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'));
     }
-    return files;
+    return snapshot;
 }
 export function workspaceSha(snapshot, generatedPaths = []) {
     const outputs = new Set(generatedPaths);
@@ -500,11 +483,12 @@ function tryAcquireLock(dir, name) {
         return;
     }
     const owner = { pid: process.pid, createdAt: Date.now(), nonce: createRunId() };
-    const released = JSON.stringify({ ...owner, released: true });
-    const unlinking = JSON.stringify({ ...owner, released: true, unlinking: true });
+    const held = JSON.stringify({ ...owner, unlinking: true, released: false });
+    const unlinking = held.replace('"released":false', '"released":true ');
+    const released = JSON.stringify({ ...owner, released: true }).padEnd(held.length);
     let recoveryFd;
     try {
-        fs.writeFileSync(fd, JSON.stringify(owner).padEnd(unlinking.length));
+        fs.writeFileSync(fd, held);
         // Keep a handle to this inode so a failed unlink can be handed off without allocating a file.
         recoveryFd = fs.openSync(lock, 'r+');
     }
@@ -515,14 +499,10 @@ function tryAcquireLock(dir, name) {
     }
     leftoverLocks.delete(lock);
     return () => {
+        // Even if a full disk prevents the marker update, attempt to unlink the owned name.
+        attemptCleanup(() => fs.writeSync(fd, unlinking, 0, 'utf8'));
+        attemptCleanup(() => fs.closeSync(fd));
         try {
-            try {
-                fs.ftruncateSync(fd, 0);
-                fs.writeSync(fd, unlinking, 0, 'utf8');
-            }
-            finally {
-                fs.closeSync(fd);
-            }
             for (let attempt = 0;; attempt++) {
                 try {
                     fs.unlinkSync(lock);
@@ -541,7 +521,7 @@ function tryAcquireLock(dir, name) {
         catch (err) {
             leftoverLocks.set(lock, owner.nonce);
             // After the last unlink attempt it is safe for another live process to reclaim the name.
-            fs.writeSync(recoveryFd, released.padEnd(unlinking.length), 0, 'utf8');
+            fs.writeSync(recoveryFd, released, 0, 'utf8');
             throw err;
         }
         finally {
@@ -774,10 +754,13 @@ export function auditedEvidence(final, projectRoot) {
         throw new Error('Verdict cache differs from the completed audit');
     const probeFiles = new Set();
     const manifest = loadManifest(childPath(final, 'evidence_manifest.json'), [projectRoot], probeFiles);
-    if (state)
-        verifyEvidenceDigest(manifest, state.manifest, state.evidence_digest);
-    else
+    if (!state)
         requireLegacyAudit(manifest, cache);
+    else if (state.evidence_schema !== undefined || 'evidence_digest' in state || 'original_screen_hashes' in state)
+        verifyEvidenceDigest(manifest, state.manifest, state.evidence_digest);
+    else if (!state.run_id || cache.run_id !== state.run_id || !state.scorecard ||
+        !('screen_hashes' in state) || !isDeepStrictEqual(state.screen_hashes, cache.screen_hashes))
+        throw new Error('Incomplete legacy audit: missing verified screen hashes, cache or scorecard');
     const sorted = (ids) => JSON.stringify(ids.sort());
     const ids = sorted(manifest.screens.map((s) => s.screen_id));
     if (!manifest.screens.length ||
@@ -815,11 +798,41 @@ export function auditedEvidence(final, projectRoot) {
                 ready.add(sid);
             expected[sid] = item.sha256;
         }
+        if (screen.sanity?.capture_error)
+            throw new Error('Unresolved blocker: capture_error ' + sid);
+        if (screen.sanity?.state_ready === false)
+            throw new Error('Unresolved blocker: state_not_ready ' + sid);
+    }
+    for (const [id, code] of Object.entries(receipt?.screen_blockers ?? {}))
+        throw new Error('Unresolved blocker: ' + code + ' ' + id);
+    const blockedProbe = receipt?.probes?.find((p) => p.status === 'BLOCKER');
+    if (blockedProbe)
+        throw new Error('Unresolved blocker: panel_blocker ' + blockedProbe.id);
+    for (const panel of Object.keys(probeReports)) {
+        const ref = receipt?.probe_reports?.[panel];
+        if (!ref)
+            continue;
+        const staged = loadSpotProbeReport(ref, spot, probeFiles);
+        const key = probeReports[panel];
+        const file = staged[key];
+        if (!file)
+            throw new Error('Missing verified spot probe report: ' + panel);
+        const rows = readJson(file)[panel === 'P5' ? 'flows' : 'probes'];
+        for (const result of receipt.probes ?? []) {
+            if (result.panel === panel && !rows.some((r) => r[panel === 'P5' ? 'flow_id' : 'probe_id'] === result.id && r.status === result.status))
+                throw new Error('Spot probe receipt differs from report: ' + result.id);
+        }
+        manifest[key] = file;
+        if (panel === 'P4')
+            manifest.filmstrips = staged.filmstrips;
+        if (panel === 'P5')
+            manifest.flow_shots = staged.flow_shots;
     }
     if (!card.blockers && card.blocker_reasons?.length)
         throw new Error('Unresolved blocker: legacy audit requires a new review');
     for (const blocker of card.blockers ?? []) {
-        if (spotClearsBlocker(blocker, ready, receipt?.probes))
+        if (spotClearsBlocker(blocker, ready, receipt?.probes) &&
+            (blocker.code !== 'panel_blocker' || receipt?.probe_reports?.[blocker.panel]))
             continue;
         throw new Error('Unresolved blocker: ' + blocker.code + ' ' + blocker.subject);
     }

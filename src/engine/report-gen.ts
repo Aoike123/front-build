@@ -25,6 +25,10 @@ export const RUBRICS: Record<Panel, string[]> = {
   P4: ['motion/review-animations.md', 'motion/animation-performance.md'],
   P5: ['usability/critique-rubric.md'],
 };
+export const BLIND_RUBRICS = {
+  P1: ['visual/blind-craft-floor.md', 'visual/blind-polish.md', 'visual/blind-interface-review.md'],
+  P2: ['micro/blind-web-design-guidelines.md', 'micro/blind-break-ui.md'],
+};
 
 const portable = (p: string) => p.split(path.sep).join('/');
 export function copyImages(imagePaths: Iterable<string>, dest: string, sourceRoot?: string): Record<string, string> {
@@ -99,7 +103,7 @@ export function collectRubricInventory(skillRoot: string, enabledPanels: Iterabl
   return Object.fromEntries(
     [...enabledPanels].map((panel) => [
       panel,
-      RUBRICS[panel].map((rel) => {
+      (panel === 'P1' ? BLIND_RUBRICS.P1 : panel === 'P2' ? [...BLIND_RUBRICS.P2, ...RUBRICS.P2] : RUBRICS[panel]).map((rel) => {
         const p = path.resolve(skillRoot, 'rubrics', rel);
         const lines = fs.readFileSync(p, 'utf8').split(/\r\n|[\n\r]/);
         if (lines.at(-1) === '') lines.pop();

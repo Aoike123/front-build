@@ -18,7 +18,7 @@ import {
 } from '../engine/spec-baseline.js';
 import { normalizeWeights } from '../engine/scoring.js';
 import { inlineSchema, validateSchema, type JsonSchema } from '../engine/schema-validator.js';
-import { RUBRICS } from '../engine/report-gen.js';
+import { BLIND_RUBRICS, RUBRICS } from '../engine/report-gen.js';
 import type { SessionState, FrontbuildSessionInput, Panel, PanelInput, FixtureLanes } from './types.js';
 
 import { workflowState, nextAction, recoverCapture } from './state.js';
@@ -109,25 +109,45 @@ export function panelSchema(name: string) {
   const book = schemaBook();
   return inlineSchema(book.panels[name], book);
 }
-const roles = { P1: 'p1_visual', P2: 'p2_micro', P3: 'p3_lifecycle', P4: 'p4_motion', P5: 'p5_usability' };
-export function rubricPaths(panel: Panel) {
-  return RUBRICS[panel].map((p) => path.join(skillRoot, 'rubrics', p));
+const reviews = {
+  p1_visual: { role: 'p1_visual', schema: 'p1_visual_slice', rubrics: BLIND_RUBRICS.P1 },
+  p1_calibration: { role: 'p1_calibration', schema: 'p1_calibration', rubrics: BLIND_RUBRICS.P1 },
+  p2_blind: { role: 'p2_micro', schema: 'p2_blind_phase1', rubrics: BLIND_RUBRICS.P2 },
+  p2_trace: { role: 'p2_micro', schema: 'p2_trace_phase2', rubrics: RUBRICS.P2 },
+  p3: { role: 'p3_lifecycle', schema: 'p3_lifecycle', rubrics: RUBRICS.P3 },
+  p4: { role: 'p4_motion', schema: 'p4_motion', rubrics: RUBRICS.P4 },
+  p5: { role: 'p5_usability', schema: 'p5_usability', rubrics: RUBRICS.P5 },
+};
+type ReviewKind = keyof typeof reviews;
+export function rubricPaths(kind: ReviewKind) {
+  return reviews[kind].rubrics.map((p) => path.join(skillRoot, 'rubrics', p));
 }
-export function packet(kind: string, panel: Panel, schema: string, locale: string | undefined, payload: object) {
+function packetFiles(kind: ReviewKind) {
+  return {
+    common_path: path.join(skillRoot, 'roles', '_common.md'),
+    role_path: path.join(skillRoot, 'roles', reviews[kind].role + '.md'),
+    rubric_paths: rubricPaths(kind),
+  };
+}
+export function packet(kind: ReviewKind, locale: string | undefined, payload: object) {
   return {
     kind,
     output_language: locale ?? 'en',
-    role_path: path.join(skillRoot, 'roles', roles[panel] + '.md'),
-    rubric_paths: rubricPaths(panel),
-    schema: panelSchema(schema),
+    ...packetFiles(kind),
+    schema: panelSchema(reviews[kind].schema),
     payload,
   };
 }
-export function validateReview(schema: string, value: unknown, panel?: Panel) {
-  validateSchema(value, panelSchema(schema));
-  if (!panel) return;
+// Rebind persisted packets to the installed role and rubric files on resume or replay.
+export function restorePacket(task: ReturnType<typeof packet>, locale?: string) {
+  return { ...task, ...packetFiles(task.kind), output_language: task.output_language ?? locale ?? 'en' };
+}
+export function validateReview(kind: ReviewKind | 'fix_worker_result', value: unknown) {
+  const schema = panelSchema(kind === 'fix_worker_result' ? kind : reviews[kind].schema);
+  validateSchema(value, schema);
+  if (kind === 'fix_worker_result' || !schema.properties?.rubrics_loaded) return;
   const receipts = (value as { rubrics_loaded: string[] }).rubrics_loaded.map((p) => p.replaceAll('\\', '/'));
-  for (const rel of RUBRICS[panel]) {
+  for (const rel of reviews[kind].rubrics) {
     if (!receipts.some((p) => p === rel || p.endsWith('/' + rel) || p === path.basename(rel)))
       throw new Error('Missing rubric receipt: ' + rel);
   }
@@ -148,9 +168,12 @@ export function session(input: FrontbuildSessionInput) {
     if (archivedRound !== undefined && state.archived_round !== archivedRound)
       saved = checkpointArchivedRound(state, archivedRound);
     else if (needsSave) saveSession(state);
-    if (resume && round?.pending_tasks?.some((task) => task.output_language === undefined)) {
-      for (const task of round.pending_tasks) task.output_language ??= state.locale;
-      writeJsonAtomic(checkpoint, round);
+    if (resume && round?.pending_tasks) {
+      const tasks = round.pending_tasks.map((task) => restorePacket(task, state.locale));
+      if (JSON.stringify(tasks) !== JSON.stringify(round.pending_tasks)) {
+        round.pending_tasks = tasks;
+        writeJsonAtomic(checkpoint, round);
+      }
     }
     if (resume) writeJsonAtomic(childPath(home, 'active.json'), { change_id: state.change_id });
     return {

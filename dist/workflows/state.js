@@ -16,8 +16,9 @@ const transitions = {
     awaiting_fix_verify: { when: (s) => s.ownership && !s.verified, next: 'verify', allowed: ['fix_gate.prepare', 'fix_gate.verify'] },
     awaiting_fix: { when: (s) => s.fixRequired && !s.ownership, next: 'prepare', allowed: ['fix_gate.prepare'] },
     awaiting_anchor: { when: (s) => s.anchorRequired && !s.ownership, next: 'anchor', allowed: ['anchor', 'fix_gate.prepare'] },
-    awaiting_capture: { when: () => true, next: 'capture', allowed: ['capture', 'fix_gate.prepare', 'fix_gate.verify'] },
+    awaiting_capture: { when: () => true, next: 'capture', allowed: ['anchor', 'capture', 'fix_gate.prepare', 'fix_gate.verify'] },
 };
+export const phases = Object.keys(transitions);
 export function assertAllowed(phase, tool, action) {
     const family = tool.replace(/^frontbuild_/, '');
     const name = action ? family + '.' + action : family;
@@ -77,7 +78,7 @@ export function workflowState(session) {
         anchorRequired: !!session.anchor_pending || ((session.panels.includes('P1') ||
             ['new', 'anchor'].includes(session.mode)) && !fs.existsSync(anchorPath(root))),
     };
-    const phase = Object.keys(transitions).find((p) => transitions[p].when(observed));
+    const phase = phases.find((p) => transitions[p].when(observed));
     let archiveReady = round?.next_action === 'archive';
     if (phase === 'awaiting_user_decision' && !archiveReady && round) {
         const spot = childPath(childPath(dir, 'spot-verify'), 'verified.json');

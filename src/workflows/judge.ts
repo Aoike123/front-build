@@ -21,14 +21,14 @@ import {
   cleanNeutral,
   hashes,
   probeKeys,
-  probeSchemas,
+  probeKinds,
   reports,
   revision,
   type AuditRound,
   type Probes,
   type VerdictCache,
 } from './capture.js';
-import { sessionState, roundDir, packet, rubricPaths, validateReview } from './session.js';
+import { sessionState, roundDir, packet, restorePacket, rubricPaths, validateReview } from './session.js';
 import type {
   FrontbuildJudgeInput,
   P1VisualSlice,
@@ -58,7 +58,7 @@ function traceKey(root: string) {
     JSON.stringify([
       revision(root),
       captureWorkspaceSnapshot(root),
-      rubricPaths('P2').map((p) => sha256Hex(fs.readFileSync(p))),
+      rubricPaths('p2_trace').map((p) => sha256Hex(fs.readFileSync(p))),
     ]),
   );
 }
@@ -109,10 +109,7 @@ export function judge(input: FrontbuildJudgeInput) {
     return {
       ...response,
       ...(state.step === 'trace' ? { evidence_key: state.trace_key ?? state.run_id } : {}),
-      tasks: response.tasks.map((task: unknown) => {
-        if (!task || typeof task !== 'object' || Array.isArray(task) || 'output_language' in task) return task;
-        return { ...task, output_language: session.locale ?? 'en' };
-      }),
+      tasks: response.tasks.map((task) => restorePacket(task, session.locale)),
     };
   }
   function checkpoint<T extends Record<string, unknown>>(response: T) {
@@ -298,7 +295,7 @@ export function judge(input: FrontbuildJudgeInput) {
       'P2 slice',
     );
     for (const phase of phases) {
-      validateReview('p2_blind_phase1', phase, 'P2');
+      validateReview('p2_blind', phase);
       coverage(state, phase);
       for (const v of phase.screen_verdicts) v.screen_id = real(v.screen_id);
       for (const d of phase.defects) d.screen_ids = d.screen_ids.map(real);
@@ -311,7 +308,7 @@ export function judge(input: FrontbuildJudgeInput) {
         if (state.cached_probes.includes(p)) Object.assign(probes, { [p]: state.cache!.probes[p] });
         continue;
       }
-      validateReview(probeSchemas[p], v, p);
+      validateReview(probeKinds[p], v);
       const entries = v && ('flow_results' in v ? v.flow_results : v.probe_results);
       const evidence = readJson<Record<string, unknown>>(state.manifest[reports[p]]!);
       const assigned = evidence[p === 'P5' ? 'flows' : 'probes'];
@@ -342,7 +339,7 @@ export function judge(input: FrontbuildJudgeInput) {
     state.trace_key = sha256Hex(JSON.stringify([state.trace_workspace_key, createRunId()]));
     state.step = 'trace';
     state.pending_tasks = phases.map((p) =>
-      packet('p2_trace', 'P2', 'p2_trace_phase2', session.locale, {
+      packet('p2_trace', session.locale, {
         project_root: root,
         slice_id: p.slice_id,
         defects: p.defects,
@@ -359,14 +356,14 @@ export function judge(input: FrontbuildJudgeInput) {
       delete state.phase1;
       delete state.probes;
       delete state.receipt;
-      const tasks = state.capture_tasks ?? [];
+      const tasks = state.capture_tasks?.map((task) => restorePacket(task, session.locale)) ?? [];
       if (!state.capture_tasks) {
         if (state.panels.includes('P2')) for (const slice of state.slices)
-          tasks.push(packet('p2_blind', 'P2', 'p2_blind_phase1', session.locale, {
+          tasks.push(packet('p2_blind', session.locale, {
             slice_id: slice.slice_id, screens: blindScreens(state, slice, true),
           }));
         for (const p of probeKeys.filter((p) => state.panels.includes(p) && !state.cached_probes.includes(p)))
-          tasks.push(packet(p.toLowerCase(), p, probeSchemas[p], session.locale, {
+          tasks.push(packet(probeKinds[p], session.locale, {
             evidence: readJson(state.manifest[reports[p]]!), screens: state.manifest.screens,
             images: p === 'P4' ? state.manifest.filmstrips : p === 'P5' ? state.manifest.flow_shots : [],
           }));
@@ -390,7 +387,7 @@ export function judge(input: FrontbuildJudgeInput) {
       probe_id?: string;
     }[] = [];
     for (const t of traced) {
-      validateReview('p2_trace_phase2', t);
+      validateReview('p2_trace', t);
       const original = phases.find((p) => p.slice_id === t.slice_id)!;
       same(t.traced_defects.map(frozen), original.defects.map(frozen), 'Frozen defect');
       const keep = [...original.defects];
@@ -423,7 +420,7 @@ export function judge(input: FrontbuildJudgeInput) {
             const { mapped_screens, screen_ids, ...rest } = f;
             return [{ ...rest, screen_ids: matched }];
           });
-          return packet('p1_visual', 'P1', 'p1_visual_slice', session.locale, {
+          return packet('p1_visual', session.locale, {
             slice_id: slice.slice_id,
             screens: blindScreens(state, slice),
             style_anchor: scrubAnchorPreserveLines(state.anchor),
@@ -445,12 +442,12 @@ export function judge(input: FrontbuildJudgeInput) {
     'P1 slice',
   );
   for (const batch of visual) {
-    validateReview('p1_visual_slice', batch, 'P1');
+    validateReview('p1_visual', batch);
     coverage(state, batch);
   }
   if ((input.calibrate || state.calibration_slices) && visual.length > 1 && !input.calibration) {
     state.calibration_slices = visual;
-    state.pending_tasks = [packet('p1_calibration', 'P1', 'p1_calibration', session.locale, { slices: visual })];
+    state.pending_tasks = [packet('p1_calibration', session.locale, { slices: visual })];
     return checkpoint({ ...scope, next_action: 'finalize', tasks: state.pending_tasks });
   }
   const calibration: P1Calibration = structuredClone(

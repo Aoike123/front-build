@@ -3,17 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { childPath, createRunId, readJson, runCommand, sha256Hex, writeJsonAtomic, writeBytesAtomic, } from '../engine/fs-utils.js';
-import { evidenceDigest, loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
+import { evidenceDigest, matchesEvidenceDigest, loadManifest, readManifestFile, mergePrunedManifest, copyProbeReports, probeReports, SCREEN_ID_RE } from '../engine/manifest.js';
 import { checkPngSanity, compareRounds, stripPngMetadata } from '../engine/pixel-diff.js';
 import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } from '../engine/scoring.js';
 import { copyImages } from '../engine/report-gen.js';
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
 import { captureWorkspaceSnapshot, withArchiveLock, workspaceSha } from '../engine/spec-baseline.js';
-import { anchorPath, inProject, normalizePanels, packet, positive, projectHome, roundDir, saveSession, sessionState, } from './session.js';
+import { anchorPath, inProject, normalizePanels, packet, restorePacket, positive, projectHome, roundDir, saveSession, sessionState, } from './session.js';
 import { workflowState, assertAllowed } from './state.js';
 import { verifiedFix } from './fix-gate.js';
-export const reports = { P3: 'lifecycle_report', P4: 'motion_report', P5: 'flows_report' };
-export const probeSchemas = { P3: 'p3_lifecycle', P4: 'p4_motion', P5: 'p5_usability' };
+export const reports = probeReports;
+export const probeKinds = { P3: 'p3', P4: 'p4', P5: 'p5' };
 export const probeKeys = Object.keys(reports);
 export function revision(root) {
     const r = spawnSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], {
@@ -144,18 +144,40 @@ export function formatLaneCommands(entries, panels, dir, pruning, retained, skip
     }
     return commands;
 }
-async function runLanes(parallel, serial, root, dir, max, signal) {
+export async function runLanes(parallel, serial, root, dir, max, signal) {
     const controller = new AbortController(), abort = () => controller.abort(signal?.reason);
     signal?.throwIfAborted();
     signal?.addEventListener('abort', abort, { once: true });
-    const run = (c) => runCommand(c, root, { signal: controller.signal, env: { ...process.env, FRONTBUILD_ROUND_DIR: dir } });
+    const isolate = parallel.length + serial.length > 1;
+    const lanePaths = isolate
+        ? parallel.map((_, i) => childPath(dir, 'lane-' + i + '.manifest.json')) : [];
+    const shared = childPath(dir, 'evidence_manifest.json');
+    function collect(paths) {
+        const published = paths.filter((file) => fs.existsSync(file));
+        if (!published.length)
+            return false;
+        if (fs.existsSync(shared))
+            published.unshift(shared);
+        // All publications share a base directory. A serial probe may still need to write a referenced report.
+        const manifests = published.map(readManifestFile);
+        writeJsonAtomic(shared, combineLaneManifests(manifests, path.basename(dir)));
+        return true;
+    }
+    const run = (c, manifestPath) => runCommand(c, root, {
+        signal: controller.signal,
+        env: {
+            ...process.env, FRONTBUILD_ROUND_DIR: dir,
+            ...(manifestPath && { FRONTBUILD_MANIFEST_PATH: manifestPath, FRONTBUILD_LANE_RUN_ID: createRunId() }),
+        },
+    });
     let next = 0;
     try {
         const workers = Array.from({ length: Math.min(4, max, parallel.length) }, async () => {
             while (next < parallel.length) {
                 controller.signal.throwIfAborted();
                 try {
-                    await run(parallel[next++]);
+                    const i = next++;
+                    await run(parallel[i], lanePaths[i]);
                 }
                 catch (e) {
                     if (!controller.signal.aborted)
@@ -166,12 +188,38 @@ async function runLanes(parallel, serial, root, dir, max, signal) {
         });
         await Promise.allSettled(workers);
         controller.signal.throwIfAborted();
-        for (const c of serial)
-            await run(c);
+        let collected = collect(lanePaths);
+        for (const [i, c] of serial.entries()) {
+            const output = isolate ? childPath(dir, 'serial-' + i + '.manifest.json') : undefined;
+            await run(c, output);
+            if (output && collect([output]))
+                collected = true;
+        }
+        return collected ? shared : undefined;
     }
     finally {
         signal?.removeEventListener('abort', abort);
     }
+}
+export function combineLaneManifests(manifests, run_id) {
+    if (manifests.length === 1)
+        return manifests[0];
+    const combined = {
+        schema_version: '2.0', tier: manifests[0].tier, run_id, generated_at: new Date().toISOString(),
+        screens: manifests.flatMap((m) => m.screens),
+    };
+    if (new Set(combined.screens.map((s) => s.screen_id)).size !== combined.screens.length)
+        throw new Error('Duplicate screen_id across fixture lanes');
+    for (const key of Object.values(reports)) {
+        const files = new Set(manifests.flatMap((m) => m[key] ? [m[key]] : []));
+        if (files.size > 1)
+            throw new Error('Conflicting ' + key + ' across fixture lanes');
+        if (files.size)
+            combined[key] = [...files][0];
+    }
+    for (const key of ['filmstrips', 'flow_shots'])
+        combined[key] = [...new Set(manifests.flatMap((m) => m[key] ?? []))];
+    return combined;
 }
 export async function capture(input, signal) {
     return withArchiveLock(projectHome(input.project_root), () => captureRound(input, signal), signal);
@@ -215,14 +263,24 @@ async function captureRound(input, signal) {
     const statePath = childPath(currentDir, 'round_state.json');
     const oldState = fs.existsSync(statePath) ? readJson(statePath) : undefined;
     const request = { ...input, project_root: root, change_id: session.change_id, round_index: n };
-    const requestDigest = (workspace, head) => sha256Hex(JSON.stringify([request, workspace, head, anchorHash], (_k, v) => v && typeof v === 'object' && !Array.isArray(v)
+    const supplied = input.manifest_path ? inProject(root, input.manifest_path) : undefined;
+    function inputDigest() {
+        if (!supplied || !fs.existsSync(supplied))
+            return null;
+        const files = new Set([supplied]);
+        const raw = loadManifest(supplied, [root], files);
+        for (const screen of raw.screens)
+            files.add(screen.path);
+        return [...files].sort().map((p) => [p, fs.existsSync(p) ? sha256Hex(fs.readFileSync(p)) : null]);
+    }
+    const requestDigest = (workspace, head) => sha256Hex(JSON.stringify([request, workspace, head, anchorHash, inputDigest()], (_k, v) => v && typeof v === 'object' && !Array.isArray(v)
         ? Object.fromEntries(Object.keys(v).sort().map((key) => [key, v[key]])) : v));
     // Reports and spot evidence can be published inside the project after capture.
     if (oldState?.request_digest &&
         oldState.request_digest === requestDigest(oldState.capture_workspace_snapshot, currentHead) &&
         workspaceSha(currentWorkspace, oldState.generated_paths) ===
             workspaceSha(oldState.capture_workspace_snapshot, oldState.generated_paths))
-        return { run_id: oldState.run_id, round_index: n, tasks: oldState.pending_tasks ?? [],
+        return { run_id: oldState.run_id, round_index: n, tasks: oldState.pending_tasks?.map((t) => restorePacket(t, session.locale)) ?? [],
             next_action: oldState.next_action ?? oldState.step,
             ...(oldState.step === 'trace' ? { evidence_key: oldState.trace_key ?? oldState.run_id } : {}) };
     const ids = input.declared_screens?.map((s) => (typeof s === 'string' ? s : s.screen_id));
@@ -255,8 +313,9 @@ async function captureRound(input, signal) {
                 ...new Set([...a, ...b].filter((x) => !a.has(x) || !b.has(x)).map((x) => String(JSON.parse(x)[0]))),
             ];
         }
-        if ((!previousRound ||
-            (previousRound.step === 'done' && (!c.run_id || c.run_id === previousRound.run_id))) &&
+        if ((!previousRound?.run_id ? !c.run_id :
+            previousRound.step === 'done' && c.run_id === previousRound.run_id &&
+                matchesEvidenceDigest(prior, previousRound.manifest, previousRound.evidence_digest)) &&
             c.reusable === true &&
             c.capture_workspace_sha === sha256Hex(JSON.stringify(c.workspace_snapshot)) &&
             c.style_anchor_sha256 === anchorHash &&
@@ -320,7 +379,6 @@ async function captureRound(input, signal) {
     const format = (l) => formatLaneCommands(l, panels, dir, active, retained, cachedProbes);
     const parallel = format(lanes.parallel), serial = format(lanes.serial);
     fs.mkdirSync(dir, { recursive: true });
-    const supplied = input.manifest_path ? inProject(root, input.manifest_path) : undefined;
     const manifestFile = supplied ?? childPath(dir, 'evidence_manifest.json');
     const executes = parallel.length + serial.length > 0;
     const time = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
@@ -340,7 +398,7 @@ async function captureRound(input, signal) {
             fs.unlinkSync(stamp);
         }
     }
-    await runLanes(parallel, serial, root, dir, max, signal);
+    const collected = await runLanes(parallel, serial, root, dir, max, signal);
     const synth = prior &&
         active &&
         !retained.length &&
@@ -348,16 +406,21 @@ async function captureRound(input, signal) {
         !serial.length &&
         probeKeys.every((p) => !panels.includes(p) || cachedProbes.includes(p)) &&
         (!supplied || !!(lanes.parallel.length + lanes.serial.length));
-    let manifest = synth
-        ? { schema_version: '2.0', tier: prior.tier, generated_at: new Date().toISOString(), screens: [] }
-        : loadManifest(manifestFile, [root]);
-    if (executes) {
+    const manifests = collected && collected !== manifestFile ? [loadManifest(collected, [root])] : [];
+    if (!synth && (!manifests.length || fs.existsSync(manifestFile))) {
+        const shared = loadManifest(manifestFile, [root]);
         const stamp = time(manifestFile);
         const refreshed = existing &&
-            ((manifest.run_id && manifest.run_id !== existing.run_id) ||
-                manifest.generated_at !== existing.generated_at);
-        if (!refreshed && (stamp < floor || (previousTime !== undefined && stamp <= previousTime)))
+            ((shared.run_id && shared.run_id !== existing.run_id) || shared.generated_at !== existing.generated_at);
+        if (!executes || refreshed || (stamp >= floor && (previousTime === undefined || stamp > previousTime)))
+            manifests.push(shared);
+        else if (!manifests.length)
             throw new Error('Fixture did not refresh manifest');
+    }
+    let manifest = synth
+        ? { schema_version: '2.0', tier: prior.tier, generated_at: new Date().toISOString(), screens: [] }
+        : combineLaneManifests(manifests, run_id);
+    if (executes) {
         for (const screen of manifest.screens) {
             const old = previousPngs.get(screen.path);
             const hash = sha256Hex(fs.readFileSync(screen.path));
@@ -423,6 +486,7 @@ async function captureRound(input, signal) {
         cache,
         screen_hashes: hashes(manifest),
         original_screen_hashes: screenHashes,
+        evidence_schema: 2,
         evidence_digest: evidenceDigest(manifest),
         diff,
         changed_files: changed,
@@ -435,7 +499,7 @@ async function captureRound(input, signal) {
             fs.writeFileSync(childPath(neutral, 'image-' + (i + 1) + '.png'), bytes);
         });
         const tasks = panels.includes('P2')
-            ? slices.map((slice) => packet('p2_blind', 'P2', 'p2_blind_phase1', session.locale, {
+            ? slices.map((slice) => packet('p2_blind', session.locale, {
                 slice_id: slice.slice_id,
                 screens: blindScreens(state, slice, true),
             }))
@@ -444,7 +508,7 @@ async function captureRound(input, signal) {
             const report = manifest[reports[p]];
             if (!report)
                 throw new Error('Missing ' + p + ' evidence report');
-            tasks.push(packet(p.toLowerCase(), p, probeSchemas[p], session.locale, {
+            tasks.push(packet(probeKinds[p], session.locale, {
                 evidence: readJson(report),
                 screens: manifest.screens,
                 images: p === 'P4' ? manifest.filmstrips : p === 'P5' ? manifest.flow_shots : [],

@@ -14,6 +14,7 @@ import { lintStyleAnchor } from '../engine/anchor-lint.js';
 import { publishBaseline } from '../engine/spec-baseline.js';
 import { anchorPath, changeDir, inProject, projectHome, saveSession, sessionState } from './session.js';
 import type { FrontbuildAnchorInput } from './types.js';
+import { workflowState, assertAllowed } from './state.js';
 
 type Project = Pick<FrontbuildAnchorInput, 'project_root' | 'change_id'>;
 function selectedSession(input: Project) {
@@ -59,6 +60,8 @@ function impeccable(root: string, args: string[], signal?: AbortSignal, accepted
 export async function anchor(input: FrontbuildAnchorInput, signal?: AbortSignal, lock: Lock = unlocked,
   onPickerReady?: (picker: { key: string; url: string }) => Promise<void>) {
   const root = fs.realpathSync.native(input.project_root);
+  const session = selectedSession(input);
+  if (session) assertAllowed(workflowState(session).phase, 'frontbuild_anchor', input.action);
   switch (input.action) {
     case 'brief': {
       const body =
@@ -110,7 +113,6 @@ export async function anchor(input: FrontbuildAnchorInput, signal?: AbortSignal,
         writeTextAtomic(childPath(stage, 'style_anchor.md'), body),
       );
       if (design) writeTextAtomic(design, input.design_md!);
-      const session = selectedSession(input);
       if (session?.anchor_pending) {
         delete session.anchor_pending;
         saveSession(session);

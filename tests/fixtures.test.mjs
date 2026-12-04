@@ -11,6 +11,8 @@ import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { packRelease } from '../scripts/pack-release.mjs';
+import { session, roundDir } from '../dist/workflows/session.js';
+import { capture } from '../dist/workflows/capture.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const releaseTag = 'v' + JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
@@ -687,6 +689,44 @@ test('concurrent Playwright runs isolate PNGs, sidecars and manifests across tes
   assert.equal(fs.existsSync(invalidDir), false);
 });
 
+test('capture collects both Playwright lane manifests from one shared round directory', async (t) => {
+  const project = path.join(dir, 'parallel-project');
+  fs.mkdirSync(project);
+  const base = { project_root: project, change_id: 'parallel' };
+  const { session: state } = session({ ...base, action: 'start', panels: ['P2'] });
+  const script = path.join(project, 'lane.mjs');
+  fs.writeFileSync(script, `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import Reporter, { frontbuildScreenshot } from ${JSON.stringify(pathToFileURL(path.join(dir, 'playwright_adapter.mjs')).href)};
+    const [id, png] = process.argv.slice(2);
+    const outDir = process.env.FRONTBUILD_ROUND_DIR;
+    const reporter = new Reporter({ outDir, runId: 'configured', manifestPath: path.join(outDir, 'shared.json') });
+    reporter.onBegin({ workers: 1 });
+    await frontbuildScreenshot({
+      evaluate: async (_fn, args) => args ? {} : true,
+      screenshot: async ({ path }) => fs.writeFileSync(path, Buffer.from(png, 'base64')),
+    }, { screen_id: id }, { testId: 'test' });
+    reporter.onEnd({ status: 'passed' });
+    fs.writeFileSync(path.join(outDir, id + '.txt'), reporter.publishPath);
+  `);
+  const parallel = [
+    ['a', 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNgZGL+9fcEAAXTAsa9rLB0AAAAAElFTkSuQmCC'],
+    ['b', 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNgYmL+9fcEAAXZAscvic93AAAAAElFTkSuQmCC'],
+  ].map((args) => [process.execPath, script, ...args]);
+  const serial = [[process.execPath, '-e',
+    'const fs=require("fs"),p=require("path").join(process.env.FRONTBUILD_ROUND_DIR,"evidence_manifest.json");' +
+    'require("assert/strict").deepEqual(JSON.parse(fs.readFileSync(p)).screens.map(s=>s.screen_id),["a","b"]);']];
+  const result = await capture({ ...base, declared_screens: ['a', 'b'], fixture_lanes: { parallel, serial } });
+  const round = JSON.parse(fs.readFileSync(path.join(roundDir(state), 'round_state.json')));
+  t.after(() => fs.rmSync(round.neutral_dir, { recursive: true, force: true }));
+  assert.deepEqual(round.manifest.screens.map((s) => s.screen_id), ['a', 'b']);
+  const sharedDir = path.join(roundDir(state), 'runs', result.run_id);
+  const paths = ['a', 'b'].map((id) => fs.readFileSync(path.join(sharedDir, id + '.txt'), 'utf8'));
+  assert.notEqual(paths[0], paths[1]);
+  assert.deepEqual(paths.map((p) => JSON.parse(fs.readFileSync(p)).screens.map((s) => s.screen_id)), [['a'], ['b']]);
+});
+
 test('Playwright publishes only to the matching round directory or an explicit manifest destination', async (t) => {
   resetReporterEnv(t);
   const roundDir = path.join(dir, 'reporter-round');
@@ -845,9 +885,11 @@ test('pack script rejects every package or plugin version mismatch before creati
 function checkSkillLinks(bundle) {
   const skill = path.join(bundle, 'skills/frontbuild');
   const roles = path.join(skill, 'roles');
-  const rubrics = path.join(skill, 'rubrics') + path.sep;
+  const rubrics = path.join(skill, 'rubrics');
   const docs = [path.join(skill, 'SKILL.md'), ...fs.readdirSync(roles)
-    .filter((name) => name.endsWith('.md')).map((name) => path.join(roles, name))];
+    .filter((name) => name.endsWith('.md')).map((name) => path.join(roles, name)),
+    ...fs.readdirSync(rubrics, { recursive: true }).filter((name) => name.endsWith('.md'))
+      .map((name) => path.join(rubrics, name))];
   let checkedLinks = 0;
   for (const doc of docs) {
     const markdown = fs.readFileSync(doc, 'utf8').replace(/^```[^\n]*\n[\s\S]*?^```[^\n]*/gm, '');
@@ -855,12 +897,10 @@ function checkSkillLinks(bundle) {
     for (const match of markdown.matchAll(targets)) {
       const link = match[1] || match[2];
       if (/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(link)) continue;
-      checkedLinks++;
       const target = path.resolve(path.dirname(doc), decodeURIComponent(link.split(/[?#]/)[0]));
-      if (fs.existsSync(target)) continue;
-      const message = path.relative(bundle, doc) + ' links to missing ' + link;
-      if (target.startsWith(rubrics)) console.warn(message);
-      else assert.fail(message);
+      if (path.extname(target).toLowerCase() === '.md') checkedLinks++;
+      else if (doc.startsWith(rubrics + path.sep)) continue;
+      assert.ok(fs.existsSync(target), path.relative(bundle, doc) + ' links to missing ' + link);
     }
   }
   assert.ok(checkedLinks > 0, 'Expected relative Markdown links in the packaged skill documentation');
@@ -878,9 +918,9 @@ test('consumer smoke verifies skill links and required rubrics, then lists six t
   if (process.platform === 'win32') execFileSync('tar.exe', ['-xf', archive, '-C', bundle]);
   else execFileSync('unzip', ['-q', archive, '-d', bundle]);
   checkSkillLinks(bundle);
-  const { RUBRICS } = await import(pathToFileURL(path.join(bundle, 'dist/engine/report-gen.js')));
+  const { RUBRICS, BLIND_RUBRICS } = await import(pathToFileURL(path.join(bundle, 'dist/engine/report-gen.js')));
   const rubricDir = path.join(bundle, 'skills/frontbuild/rubrics');
-  const required = Object.values(RUBRICS).flat();
+  const required = [...Object.values(RUBRICS), ...Object.values(BLIND_RUBRICS)].flat();
   assert.ok(required.length > 0, 'Packaged RUBRICS inventory is empty');
   for (const rel of required) {
     const file = path.resolve(rubricDir, rel);

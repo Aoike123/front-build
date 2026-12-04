@@ -203,10 +203,11 @@ export function computeRoundScore(
   }
   if (panels.includes('P4') && p4?.reduced_motion_pass === false &&
       !p4.issues.some((i) => i.rule_tag.startsWith('RM'))) {
+    const mapped = new Set(p4.probe_results.flatMap((p) => p.mapped_screens ?? []));
     issues.push({
       panel: 'P4', severity: 'P1', origin: 'product', rule_tag: 'RM-auto',
       summary: 'Reduced-motion check failed',
-      screen_ids: manifest.screens.filter((s) => s.mapped_motion_probes?.length).map((s) => s.screen_id),
+      screen_ids: manifest.screens.filter((s) => s.mapped_motion_probes?.length || mapped.has(s.screen_id)).map((s) => s.screen_id),
     });
   }
   if (panels.includes('P1'))
@@ -215,7 +216,7 @@ export function computeRoundScore(
         if (
           !issues.some(
             (i) =>
-              (i.origin === 'product' || i.origin === 'unknown') &&
+              i.panel === 'P2' && (i.origin === 'product' || i.origin === 'unknown') &&
               i.screen_ids.includes(sid) &&
               i.rule_tag === flaw.rule_tag && i.zone === flaw.zone &&
               i.severity === flaw.severity,

@@ -8,20 +8,29 @@ import {
   readJson,
   sha256Hex,
   skillRoot,
+  sourcePath,
   writeJsonAtomic,
 } from './fs-utils.js';
 import { validateSchema, type JsonSchema } from './schema-validator.js';
 import { copyImages } from './report-gen.js';
 
 export const SCREEN_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
-const reports = ['lifecycle_report', 'motion_report', 'flows_report'] as const;
+export const probeReports = { P3: 'lifecycle_report', P4: 'motion_report', P5: 'flows_report' } as const;
+const reports = Object.values(probeReports);
 const images = ['filmstrips', 'flow_shots'] as const;
+type ProbePanel = keyof typeof probeReports;
+export interface SpotProbeReport { path: string; digest: string }
 
 function check(data: unknown): asserts data is EvidenceManifest {
   validateSchema(data, readJson<JsonSchema>(path.join(skillRoot, 'templates/evidence_manifest.schema.json')));
   const ids = (data as EvidenceManifest).screens.map((s) => s.screen_id);
   if (new Set(ids).size !== ids.length || ids.some((id) => !id.trim()))
     throw new Error('Screen IDs must be nonempty and unique');
+}
+export function readManifestFile(file: string) {
+  const data = readJson(file);
+  check(data);
+  return data;
 }
 function mapPngRefs(value: unknown, fn: (name: string) => string): unknown {
   if (typeof value === 'string' && /\.png$/i.test(value)) return fn(value);
@@ -59,9 +68,12 @@ export function evidenceDigest(manifest: EvidenceManifest): string {
   ));
 }
 
+export function matchesEvidenceDigest(manifest: EvidenceManifest, checkpoint: EvidenceManifest, expected?: string) {
+  return !!expected && isDeepStrictEqual(evidenceInventory(manifest, path.resolve), evidenceInventory(checkpoint, path.resolve))
+    && evidenceDigest(manifest) === expected;
+}
 export function verifyEvidenceDigest(manifest: EvidenceManifest, checkpoint: EvidenceManifest, expected?: string) {
-  if (!expected || !isDeepStrictEqual(evidenceInventory(manifest, path.resolve), evidenceInventory(checkpoint, path.resolve))
-      || evidenceDigest(manifest) !== expected)
+  if (!matchesEvidenceDigest(manifest, checkpoint, expected))
     throw new Error('Frozen evidence differs from audit (evidence digest mismatch); re-capture first');
 }
 function inside(root: string, p: string) {
@@ -78,8 +90,7 @@ export function loadManifest(manifestPath: string, allowedRoots?: readonly strin
   }
   const manifest = canonicalPath(manifestPath);
   const base = path.dirname(manifest);
-  const data = readJson(manifest);
-  check(data);
+  const data = readManifestFile(manifest);
   for (const s of data.screens) if (s.path || roots) s.path = resolve(base, s.path);
   for (const k of reports) if (data[k]) data[k] = resolve(base, data[k]);
   for (const k of images) if (data[k]) data[k] = data[k].map((p) => resolve(base, p));
@@ -101,10 +112,60 @@ export function loadManifest(manifestPath: string, allowedRoots?: readonly strin
     if (shots.size) data.flow_shots = [...shots];
   }
   if (probeEvidence) {
+    if (data.motion_report) {
+      const dir = path.dirname(data.motion_report);
+      mapPngRefs(readJson(data.motion_report), (name) => {
+        probeEvidence.add(resolve(dir, name));
+        return name;
+      });
+    }
     for (const key of reports) if (data[key]) probeEvidence.add(data[key]);
     for (const key of images) for (const png of data[key] ?? []) probeEvidence.add(png);
   }
   return data;
+}
+
+// Freeze a partial rerun with the untouched rows of the previous verified report.
+// Resolve each report's relative images before merging rows from different directories.
+export function stageSpotProbeReport(panel: ProbePanel, before: EvidenceManifest, after: EvidenceManifest,
+  dest: string, root: string): SpotProbeReport {
+  const key = probeReports[panel], list = panel === 'P5' ? 'flows' : 'probes';
+  const read = (file?: string | null) => file
+    ? mapPngRefs(readJson(file), (p) => path.resolve(path.dirname(file), p)) as Record<string, unknown>
+    : {};
+  const original = read(before[key]), fresh = read(after[key]);
+  const merged = { ...original, ...fresh };
+  const oldImages = new Set<string>();
+  mapPngRefs(original, (p) => { oldImages.add(p); return p; });
+  for (const field of panel === 'P4' ? [list, 'reducedMotionSweep'] : [list]) {
+    const rows = fresh[field];
+    if (!Array.isArray(rows)) continue;
+    const id = panel === 'P5' ? 'flow_id' : 'probe_id';
+    const updated = new Set(rows.map((r) => r?.[id]).filter((value) => typeof value === 'string'));
+    const prior = original[field];
+    merged[field] = [...(Array.isArray(prior) ? prior.filter((r) => !updated.has(r?.[id])) : []), ...rows];
+  }
+  const imageKey = panel === 'P4' ? 'filmstrips' : panel === 'P5' ? 'flow_shots' : undefined;
+  const paths = new Set(imageKey ? [...(before[imageKey] ?? []).filter((p) => !oldImages.has(p)), ...(after[imageKey] ?? [])] : []);
+  mapPngRefs(merged, (p) => { paths.add(p); return p; });
+  const dir = childPath(dest, panel);
+  const staged = copyImages(paths, childPath(dir, 'shots'), root);
+  const file = childPath(dir, key + '.json');
+  writeJsonAtomic(file, mapPngRefs(merged, (p) => path.relative(dir, staged[p]).split(path.sep).join('/')));
+  const manifest: EvidenceManifest = {
+    schema_version: '2.0', tier: after.tier, generated_at: after.generated_at, screens: [], [key]: file,
+    ...(imageKey && { [imageKey]: [...new Set(Object.values(staged))] }),
+  };
+  const snapshot = childPath(dir, 'manifest.json');
+  writeJsonAtomic(snapshot, manifest);
+  return { path: snapshot, digest: evidenceDigest(manifest) };
+}
+
+export function loadSpotProbeReport(ref: SpotProbeReport, spotDir: string, files?: Set<string>) {
+  const file = sourcePath(ref.path, spotDir);
+  const manifest = loadManifest(file, [path.dirname(file)], files);
+  if (evidenceDigest(manifest) !== ref.digest) throw new Error('Spot probe evidence digest mismatch');
+  return manifest;
 }
 
 export function mergePrunedManifest(

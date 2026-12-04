@@ -11,6 +11,7 @@
  *    Each run prints its isolated manifest path. A successful run also publishes to
  *    manifestPath or FRONTBUILD_MANIFEST_PATH when configured. When outDir matches
  *    FRONTBUILD_ROUND_DIR, the default publication path is outDir/evidence_manifest.json.
+ *    Parallel capture lanes receive their own run ID and manifest destination from capture.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,7 +39,7 @@ function writeAtomic(file, json) {
 
 export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
   const screenId = validateScreenId(screenMeta.screen_id);
-  const runId = opts.runId || process.env.FRONTBUILD_RUN_ID || createRunId();
+  const runId = process.env.FRONTBUILD_LANE_RUN_ID || opts.runId || process.env.FRONTBUILD_RUN_ID || createRunId();
   let testInfo = opts.testInfo;
   if (!testInfo && !opts.testId && process.env.TEST_WORKER_INDEX !== undefined) {
     const { test } = await import('@playwright/test');
@@ -108,12 +109,13 @@ export class FrontbuildManifestReporter {
     const envId = process.env.FRONTBUILD_RUN_ID;
     const publishing = [...activeReporters].find((reporter) => reporter.runId === envId);
     this.inheritedRunId = publishing ? publishing.inheritedRunId : envId;
-    this.runId = options.runId || this.inheritedRunId || createRunId();
+    const laneId = process.env.FRONTBUILD_LANE_RUN_ID;
+    this.runId = laneId || options.runId || this.inheritedRunId || createRunId();
     this.outDir = resolveOutDir(options.outDir);
     this.tier = options.tier || 'tier1';
     this.runDir = path.join(this.outDir, scopeKey(this.runId));
     this.manifestPath = path.join(this.runDir, 'evidence_manifest.json');
-    const destination = options.manifestPath || process.env.FRONTBUILD_MANIFEST_PATH;
+    const destination = laneId ? process.env.FRONTBUILD_MANIFEST_PATH : options.manifestPath || process.env.FRONTBUILD_MANIFEST_PATH;
     const roundDir = process.env.FRONTBUILD_ROUND_DIR;
     if (destination) this.publishPath = path.resolve(destination);
     else if (roundDir && path.relative(this.outDir, path.resolve(roundDir)) === '') {
