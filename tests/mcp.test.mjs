@@ -139,10 +139,22 @@ for (const framing of ['line', 'length'])
       t.after(() => fs.rmSync(semanticProject, { recursive: true, force: true }));
       const semanticStart = await c.request('tools/call', {
         name: 'frontbuild_session',
-        arguments: { project_root: semanticProject, action: 'start', panels: ['visual', 'micro', 'motion'] },
+        arguments: { project_root: semanticProject, action: 'start', panels: ['visual', 'motion'] },
       });
       assert.equal(semanticStart.result.isError, false);
-      assert.deepEqual(JSON.parse(semanticStart.result.content[0].text).session.panels, ['P1', 'P2', 'P4']);
+      const semanticBody = JSON.parse(semanticStart.result.content[0].text);
+      assert.deepEqual(semanticBody.session.panels, ['P1', 'P2', 'P4']);
+      assert.equal(semanticBody.next_action, 'anchor');
+      const probeOnlyProject = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-probe-')));
+      t.after(() => fs.rmSync(probeOnlyProject, { recursive: true, force: true }));
+      const probeOnlyStart = await c.request('tools/call', {
+        name: 'frontbuild_session',
+        arguments: { project_root: probeOnlyProject, action: 'start', panels: ['lifecycle'] },
+      });
+      assert.equal(probeOnlyStart.result.isError, false);
+      const probeOnlyBody = JSON.parse(probeOnlyStart.result.content[0].text);
+      assert.deepEqual(probeOnlyBody.session.panels, ['P3']);
+      assert.equal(probeOnlyBody.next_action, 'capture');
     },
   );
 for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['SIGTERM'])])

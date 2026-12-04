@@ -260,10 +260,13 @@ export async function capture(input: FrontbuildCaptureInput, signal?: AbortSigna
   normalizeWeights(panels);
   const max = positive(input.max_concurrency ?? 4, 'max_concurrency'),
     sliceSize = positive(input.max_per_slice ?? 10, 'max_per_slice');
-  const anchor = fs.readFileSync(anchorPath(root), 'utf8'),
-    lint = lintStyleAnchor(anchor);
-  if (!anchor.trim() || !lint.ok) throw new Error('Invalid style anchor: ' + lint.errors.join(', '));
-  const anchorHash = sha256Hex(anchor);
+  const anchorFile = anchorPath(root);
+  const anchor = fs.existsSync(anchorFile) ? fs.readFileSync(anchorFile, 'utf8') : '';
+  if (panels.includes('P1')) {
+    const lint = lintStyleAnchor(anchor);
+    if (!anchor.trim() || !lint.ok) throw new Error('Invalid style anchor: ' + lint.errors.join(', '));
+  }
+  const anchorHash = anchor ? sha256Hex(anchor) : '';
   const previous = n > 1 ? roundDir(session, n - 1) : childPath(projectHome(root), 'baseline');
   const priorPath = childPath(previous, 'evidence_manifest.json');
   const prior = fs.existsSync(priorPath) ? loadManifest(priorPath, [root]) : undefined;

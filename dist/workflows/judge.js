@@ -67,6 +67,101 @@ export function judge(input) {
     }
     const sliceIds = (panel) => state.panels.includes(panel) ? state.slices.map((s) => s.slice_id) : [];
     const scope = { run_id: state.run_id, round_index: state.round_index };
+    function finalizeRound(visual, calibration) {
+        const adjusted = new Set();
+        for (const a of calibration.adjustments) {
+            if (adjusted.has(a.screen_id) || !state.panels.includes('P1'))
+                throw new Error('Invalid calibration screen');
+            adjusted.add(a.screen_id);
+            a.screen_id = real(a.screen_id);
+        }
+        const p1 = visual.flatMap((b) => b.screens.map((s) => ({ ...s, screen_id: real(s.screen_id) })));
+        const micro = state.phase1.flatMap((p) => p.screen_verdicts), defects = state.traced.flatMap((t) => t.traced_defects);
+        const cached = new Set(state.cached_ids);
+        for (const id of cached) {
+            if (state.panels.includes('P1'))
+                p1.push(state.cache.p1_screens[id]);
+            if (state.panels.includes('P2'))
+                micro.push(state.cache.p2_verdicts[id]);
+            const a = state.cache.p1_adjustments[id];
+            if (a)
+                calibration.adjustments.push(a);
+        }
+        if (state.panels.includes('P2'))
+            for (const d of state.cache?.p2_traced_defects ?? []) {
+                const ids = d.screen_ids.filter((id) => cached.has(id));
+                if (ids.length)
+                    defects.push({ ...d, screen_ids: ids });
+            }
+        const history = [];
+        for (let i = 1; i < state.round_index; i++) {
+            const p = childPath(roundDir(session, i), 'scorecard.json');
+            if (fs.existsSync(p))
+                history.push({ ...readJson(p), round_index: i });
+        }
+        const probes = state.probes;
+        const card = computeRoundScore(state.manifest, state.panels, [{ slice_id: 'merged', screens: p1, rubrics_loaded: [], cross_screen_notes: [] }], [{ screen_verdicts: micro, traced_defects: defects }], probes.P3, probes.P4, probes.P5, calibration, history.at(-1), history.map((h) => h.global_average), session.stop_gate, state.diff);
+        const plan = computePruningPlan(card, state.changed_files, state.diff, session.profile.shared_globs, session.stop_gate.threshold);
+        const reusable = state.capture_workspace_sha === sha256Hex(JSON.stringify(captureWorkspaceSnapshot(root))) &&
+            state.capture_head === revision(root);
+        if (!reusable) {
+            plan.pruned_screens = [];
+            plan.pruned_panels = [];
+            plan.retained_screens = state.manifest.screens.map((s) => s.screen_id);
+        }
+        const report = generateRoundReport(card, state.manifest, {
+            round_index: state.round_index,
+            max_rounds: session.max_rounds,
+            style_anchor_summary: state.anchor
+                ? state.anchor.slice(0, 320)
+                : '未启用审美基准（专项维度审查）',
+        }, skillRoot, state.artifact_dir, state.diff, plan, history);
+        const reportPath = childPath(dir, 'report.md'), artifact = childPath(state.artifact_dir, 'frontbuild-r' + state.round_index + '.md');
+        writeTextAtomic(reportPath, report);
+        writeTextAtomic(artifact, report);
+        const cache = {
+            run_id: state.run_id,
+            style_anchor_sha256: state.style_anchor_sha256,
+            enabled_panels: state.panels,
+            screen_hashes: state.screen_hashes,
+            p1_screens: Object.fromEntries(p1.map((v) => [v.screen_id, v])),
+            p2_verdicts: Object.fromEntries(micro.map((v) => [v.screen_id, v])),
+            p2_traced_defects: defects,
+            p1_adjustments: Object.fromEntries(calibration.adjustments.map((v) => [v.screen_id, v])),
+            probes,
+            reusable,
+            capture_head: state.capture_head,
+            capture_workspace_sha: state.capture_workspace_sha,
+            workspace_snapshot: state.capture_workspace_snapshot,
+            head: state.capture_head,
+        };
+        writeJsonAtomic(childPath(dir, 'scorecard.json'), card);
+        writeJsonAtomic(childPath(dir, 'pruning_plan.json'), plan);
+        writeJsonAtomic(childPath(dir, 'verdict_cache.json'), cache);
+        const next = session.mode === 'audit'
+            ? 'stop'
+            : card.stop_gate_passed
+                ? session.auto
+                    ? 'archive'
+                    : 'spot_verify'
+                : card.plateau_triggered || state.round_index >= session.max_rounds
+                    ? 'stop'
+                    : 'fix_and_continue';
+        state.step = 'done';
+        state.next_action = next;
+        state.scorecard = card;
+        delete state.pending_tasks;
+        const response = checkpoint({
+            ...scope,
+            scorecard: card,
+            pruning_plan: plan,
+            report_path: reportPath,
+            artifact_path: artifact,
+            next_action: next,
+        });
+        cleanNeutral(state);
+        return response;
+    }
     if (input.step === 'beat1') {
         const phases = structuredClone(input.p2 ?? []);
         same(phases.map((s) => s.slice_id), sliceIds('P2'), 'P2 slice');
@@ -105,6 +200,10 @@ export function judge(input) {
         }
         state.phase1 = phases;
         state.probes = probes;
+        if (!state.panels.includes('P2') && !state.panels.includes('P1')) {
+            state.traced = [];
+            return finalizeRound([], { adjustments: [], cross_shell_findings: [], parity_summary: '' });
+        }
         state.trace_key = phases.length ? traceKey(root) : undefined;
         state.step = 'trace';
         state.pending_tasks = phases.map((p) => packet('p2_trace', 'P2', 'p2_trace_phase2', {
@@ -184,95 +283,5 @@ export function judge(input) {
         };
     const calibration = structuredClone(input.calibration ?? { adjustments: [], cross_shell_findings: [], parity_summary: '' });
     validateReview('p1_calibration', calibration);
-    const adjusted = new Set();
-    for (const a of calibration.adjustments) {
-        if (adjusted.has(a.screen_id) || !state.panels.includes('P1'))
-            throw new Error('Invalid calibration screen');
-        adjusted.add(a.screen_id);
-        a.screen_id = real(a.screen_id);
-    }
-    const p1 = visual.flatMap((b) => b.screens.map((s) => ({ ...s, screen_id: real(s.screen_id) })));
-    const micro = state.phase1.flatMap((p) => p.screen_verdicts), defects = state.traced.flatMap((t) => t.traced_defects);
-    const cached = new Set(state.cached_ids);
-    for (const id of cached) {
-        if (state.panels.includes('P1'))
-            p1.push(state.cache.p1_screens[id]);
-        if (state.panels.includes('P2'))
-            micro.push(state.cache.p2_verdicts[id]);
-        const a = state.cache.p1_adjustments[id];
-        if (a)
-            calibration.adjustments.push(a);
-    }
-    if (state.panels.includes('P2'))
-        for (const d of state.cache?.p2_traced_defects ?? []) {
-            const ids = d.screen_ids.filter((id) => cached.has(id));
-            if (ids.length)
-                defects.push({ ...d, screen_ids: ids });
-        }
-    const history = [];
-    for (let i = 1; i < state.round_index; i++) {
-        const p = childPath(roundDir(session, i), 'scorecard.json');
-        if (fs.existsSync(p))
-            history.push({ ...readJson(p), round_index: i });
-    }
-    const probes = state.probes;
-    const card = computeRoundScore(state.manifest, state.panels, [{ slice_id: 'merged', screens: p1, rubrics_loaded: [], cross_screen_notes: [] }], [{ screen_verdicts: micro, traced_defects: defects }], probes.P3, probes.P4, probes.P5, calibration, history.at(-1), history.map((h) => h.global_average), session.stop_gate, state.diff);
-    const plan = computePruningPlan(card, state.changed_files, state.diff, session.profile.shared_globs, session.stop_gate.threshold);
-    const reusable = state.capture_workspace_sha === sha256Hex(JSON.stringify(captureWorkspaceSnapshot(root))) &&
-        state.capture_head === revision(root);
-    if (!reusable) {
-        plan.pruned_screens = [];
-        plan.pruned_panels = [];
-        plan.retained_screens = state.manifest.screens.map((s) => s.screen_id);
-    }
-    const report = generateRoundReport(card, state.manifest, {
-        round_index: state.round_index,
-        max_rounds: session.max_rounds,
-        style_anchor_summary: state.anchor.slice(0, 320),
-    }, skillRoot, state.artifact_dir, state.diff, plan, history);
-    const reportPath = childPath(dir, 'report.md'), artifact = childPath(state.artifact_dir, 'frontbuild-r' + state.round_index + '.md');
-    writeTextAtomic(reportPath, report);
-    writeTextAtomic(artifact, report);
-    const cache = {
-        run_id: state.run_id,
-        style_anchor_sha256: state.style_anchor_sha256,
-        enabled_panels: state.panels,
-        screen_hashes: state.screen_hashes,
-        p1_screens: Object.fromEntries(p1.map((v) => [v.screen_id, v])),
-        p2_verdicts: Object.fromEntries(micro.map((v) => [v.screen_id, v])),
-        p2_traced_defects: defects,
-        p1_adjustments: Object.fromEntries(calibration.adjustments.map((v) => [v.screen_id, v])),
-        probes,
-        reusable,
-        capture_head: state.capture_head,
-        capture_workspace_sha: state.capture_workspace_sha,
-        workspace_snapshot: state.capture_workspace_snapshot,
-        head: state.capture_head,
-    };
-    writeJsonAtomic(childPath(dir, 'scorecard.json'), card);
-    writeJsonAtomic(childPath(dir, 'pruning_plan.json'), plan);
-    writeJsonAtomic(childPath(dir, 'verdict_cache.json'), cache);
-    const next = session.mode === 'audit'
-        ? 'stop'
-        : card.stop_gate_passed
-            ? session.auto
-                ? 'archive'
-                : 'spot_verify'
-            : card.plateau_triggered || state.round_index >= session.max_rounds
-                ? 'stop'
-                : 'fix_and_continue';
-    state.step = 'done';
-    state.next_action = next;
-    state.scorecard = card;
-    delete state.pending_tasks;
-    const response = checkpoint({
-        ...scope,
-        scorecard: card,
-        pruning_plan: plan,
-        report_path: reportPath,
-        artifact_path: artifact,
-        next_action: next,
-    });
-    cleanNeutral(state);
-    return response;
+    return finalizeRound(visual, calibration);
 }

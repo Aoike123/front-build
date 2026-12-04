@@ -566,3 +566,43 @@ test('multiple visual slices can request calibration and replay the completed re
   assert.deepEqual(state2.cached_ids, []);
   assert.ok(retry.run_id);
 });
+
+test('specialist probe-only dimension runs end-to-end without style_anchor in a single judge step', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-p3-only-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = { project_root: root, change_id: 'lifecycle-only' };
+  const started = session({ ...base, action: 'start', mode: 'polish', panels: ['lifecycle'], auto: true });
+  assert.equal(started.next_action, 'capture');
+  assert.deepEqual(started.session.panels, ['P3']);
+  const p = (n) => path.join(root, n);
+  fs.writeFileSync(p('modal.png'), samples[0]);
+  writeJsonAtomic(p('p3.json'), { probes: [{ probe_id: 'dialog-esc' }] });
+  writeJsonAtomic(p('manifest.json'), {
+    schema_version: '2.0',
+    generated_at: 'today',
+    tier: 'tier0',
+    screens: [{ ...shot('modal', 'modal.png'), mapped_lifecycle_probes: ['dialog-esc'] }],
+    lifecycle_report: 'p3.json',
+  });
+  const cap = await capture({ ...base, manifest_path: 'manifest.json' });
+  const state = readJson(path.join(roundDir(started.session, 1), 'round_state.json'));
+  t.after(() => fs.rmSync(state.neutral_dir, { recursive: true, force: true }));
+  assert.equal(cap.tasks.length, 1);
+  assert.equal(cap.tasks[0].kind, 'p3');
+  const judged = judge({
+    ...base,
+    run_id: cap.run_id,
+    step: 'beat1',
+    p3: {
+      dimension_score: 9.8,
+      probe_results: [{ probe_id: 'dialog-esc', status: 'PASS', score: 9.8, mapped_screens: ['modal'], notes: 'ok' }],
+      issues: [],
+      rubrics_loaded: cap.tasks[0].rubric_paths,
+    },
+  });
+  assert.equal(judged.next_action, 'archive');
+  assert.equal(judged.scorecard.global_average, 9.8);
+  assert.match(fs.readFileSync(judged.report_path, 'utf8'), /交互与无障碍/);
+  const archived = await finish({ ...base, action: 'archive' });
+  assert.equal(archived.next_action, 'stop');
+});

@@ -4,107 +4,111 @@
 
 # Front Build (`frontbuild`)
 
-**让 AI 做出商业级前端界面——直接说人话，由插件自动完成风格定调、真实截图盲审与逐轮精修**
+**Build commercial-grade frontend UI with AI — speak naturally while the plugin aligns visual direction, runs isolated real-browser blind audits, and polishes iteratively**
 
-支持 **Antigravity · Claude Code · Codex** ｜ **纯 TypeScript / Node.js · 零 Python · 零运行时依赖** ｜ **Windows · macOS · Linux**
+Supports **Antigravity · Claude Code · Codex** ｜ **Pure TypeScript / Node.js · Zero Python · Zero Runtime Dependencies** ｜ **Windows · macOS · Linux**
+
+**English** · [简体中文](./README.zh-CN.md)
 
 </div>
 
 ---
 
-## 为什么用 Front Build？
+## Why Front Build?
 
-让 AI 直接“优化一下页面”，最容易遇到四个问题：
+Asking an AI to "make this UI look better" hits four predictable bottlenecks:
 
-| 常见痛点 | Front Build 怎么解决 |
+| Common Bottleneck | How Front Build Solves It |
 | :--- | :--- |
-| **写出来全是 AI 模板脸** | 改代码前先定审美基准：新建项目会先帮你梳理产品定位，再弹出真实风格样稿卡片让你挑定视觉方向，之后全流程严格照此执行。 |
-| **AI 自己改自己夸，评分注水** | **真机隔离盲审**：截完真实页面后匿名打包送审，评审看不到源码、历史分和目标分，只看实机截图与客观测量数据打分。 |
-| **改一个小地方全站重跑太慢** | **按改动范围智能复拍**：改了哪几屏只重拍哪几屏，没动且已达标的页面直接复用上轮结果。 |
-| **还要背命令、记参数** | **纯自然语言交互**：像和设计师聊需求一样直接表达想法，AI 自动理解并执行全流程。 |
+| **Generic AI template look** | Locks visual direction before editing code: new projects align on product goals and let you pick from real rendered style cards, keeping every round consistent. |
+| **Self-grading & score inflation** | **Isolated real-browser blind audit**: screenshots are anonymized before review so evaluators judge strictly from real rendered pixels and objective metrics, isolated from source code and score history. |
+| **Slow full-site re-runs after tiny edits** | **Scoped incremental re-capture**: re-captures only the screens affected by recent changes and reuses verified passing screens from the previous round. |
+| **Complex flags to remember** | **Pure natural language**: describe what you want in plain words, and the AI translates your intent across the full pipeline automatically. |
 
 ---
 
-## 快速安装（30 秒装好）
+## Quick Install (30 Seconds)
 
-> 仓库已提交编译好的 `dist/` 与零依赖运行引导器 `bin/run-node.cjs`，安装后**无需 `npm install`、无需 Python**，开箱即用（仅需本机具备 Node.js）。
+> Pre-built `dist/` bundles and the zero-dependency launcher `bin/run-node.cjs` are committed directly in the repository — ready out of the box with Node.js >= 20.
 
-### 方式 1：Antigravity 插件直装（推荐）
+### Option 1: Direct Install in Antigravity (Recommended)
 ```bash
 agy plugin install https://github.com/Aoike123/front-build
 ```
-或直接克隆到你的插件目录（安装后重开对话即可识别 `frontbuild` Skill 与 `frontbuild` MCP）：
-- **Windows**：`git clone https://github.com/Aoike123/front-build.git "%USERPROFILE%\.gemini\config\plugins\front-build"`
-- **macOS / Linux**：`git clone https://github.com/Aoike123/front-build.git ~/.gemini/config/plugins/front-build`
+Or clone directly into your plugins directory (start a fresh chat afterwards to load the `frontbuild` skill and MCP server):
+- **Windows**: `git clone https://github.com/Aoike123/front-build.git "%USERPROFILE%\.gemini\config\plugins\front-build"`
+- **macOS / Linux**: `git clone https://github.com/Aoike123/front-build.git ~/.gemini/config/plugins/front-build`
 
-### 方式 2：Release 离线直装包（断网 / 免拉取二进制）
-前往 [Releases](https://github.com/Aoike123/front-build/releases/latest) 下载对应系统的压缩包（已内嵌对应平台 `impeccable` 引擎），解压到插件目录使 `plugin.json` 位于根目录即可：
-- **Windows (x64)**：`front-build-v*-windows-x64.zip` → `%USERPROFILE%\.gemini\config\plugins\front-build\`
-- **macOS (Apple Silicon / Intel)**：`front-build-v*-darwin-arm64.tar.gz` / `darwin-x64.tar.gz` → `~/.gemini/config/plugins/front-build/`
-- **Linux (x64 / arm64)**：`front-build-v*-linux-x64.tar.gz` / `linux-arm64.tar.gz` → `~/.gemini/config/plugins/front-build/`
-- **轻量跨平台包**：`front-build-v*-portable.zip`（首次走新建站视觉选卡时自动下载并校验本平台引擎）
+### Option 2: Offline Release Bundles
+Download the archive for your OS from [Releases](https://github.com/Aoike123/front-build/releases/latest) (pre-bundled with the platform `impeccable` binary) and extract it so `plugin.json` sits at the plugin folder root:
+- **Windows (x64)**: `front-build-v*-windows-x64.zip` → `%USERPROFILE%\.gemini\config\plugins\front-build\`
+- **macOS (Apple Silicon / Intel)**: `front-build-v*-darwin-arm64.tar.gz` / `darwin-x64.tar.gz` → `~/.gemini/config/plugins/front-build/`
+- **Linux (x64 / arm64)**: `front-build-v*-linux-x64.tar.gz` / `linux-arm64.tar.gz` → `~/.gemini/config/plugins/front-build/`
+- **Lightweight portable bundle**: `front-build-v*-portable.zip` (downloads and SHA-256 verifies the platform binary on first greenfield visual picker run)
 
-### 方式 3：Claude Code / OpenAI Codex
-仓库已内置 `.claude-plugin/plugin.json`、`.codex-plugin/plugin.json` 与 `.mcp.json`，将插件指向本仓库目录即可原生加载 `./skills/frontbuild/SKILL.md` 与 TS 双层 MCP 服务。
-
----
-
-## 怎么用？直接说人话
-
-直接把你的想法告诉 AI 即可：
-
-- **只看体检报告，先别改代码**：
-  > “用 frontbuild 帮我体检一下当前前端页面，顺便测下弹窗和键盘焦点，只出报告别改代码”
-- **存量项目全自动打磨**：
-  > “用 frontbuild 帮我优化当前页面的视觉层次和设置弹窗动画，直接跑完达标再告诉我”
-- **全新建站 / 彻底大改版**：
-  > “用 frontbuild 从零做一个面向开发者的极简可观测性控制台，先帮我梳理定位并选风格卡片”
-- **接着上次继续修 / 收官定点复拍**：
-  > “用 frontbuild 接着上次的进度继续修” / “就改了设置页深浅两屏，用 frontbuild 复拍对比一下收尾”
+### Option 3: Claude Code / OpenAI Codex
+The repository ships `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and `.mcp.json`. Point your plugin config to this directory to load `./skills/frontbuild/SKILL.md` and the dual-layer TypeScript MCP server natively.
 
 ---
 
-## 你会经历怎样的体验？
+## How to Use — Just Speak Naturally
 
-1. **自动识别项目并保护未提交改动**
-   开跑前自动匹配项目现有的测试与预览方式，并对你工作区里尚未提交的改动做快照保护，确保优化过程不误伤已有代码。
-2. **先定风格基线，再动手改界面**
-   全新项目或大改版时，会先和你就目标用户、核心场景和配色字体对齐，并渲染真实 HTML 样稿供你选卡拍板；存量页面微调则自动沿用或提炼现有风格，不打扰你的节奏。
-3. **真机截屏 + 盲审出报 + 逐轮精修**
-   自动打开真实页面抓取多屏截图并按需实测交互与动效；每轮都会给你一份包含实机图、量化评分和具体修改清单的图文报告，并自动只重拍受改动影响的页面。
-4. **干净收官**
-   达标收尾时自动沉淀最终视觉基线、清理中间过程产生的临时截图与轮次文件；本地提交仅在你明确确认后执行。
+Share your goal in plain language:
+
+- **Read-only audit report (keep code untouched)**:
+  > "Use frontbuild to audit the current frontend, check modal dialogs and keyboard focus, and give me a report without editing code."
+- **End-to-end automated polish**:
+  > "Use frontbuild to improve the visual hierarchy and settings modal transitions on this page, and run until it passes."
+- **Greenfield build or full redesign**:
+  > "Use frontbuild to design a minimal developer observability console from scratch — align product positioning first and let me pick style cards."
+- **Resume work or spot-verify final edits**:
+  > "Use frontbuild to continue from the last checkpoint." / "I only updated light and dark views of the settings page — spot-verify those with frontbuild."
 
 ---
 
-## 五个审查维度（按你的需求自动开启）
+## What You'll Experience
 
-默认每次都会做**视觉美学 + 页面找茬**两项基础审查；只要你在对话里提到对应体验诉求，就会自动加开对应专项检查，没提到则零额外耗时：
+1. **Project detection & uncommitted-work protection**
+   Detects your project's existing test and preview setup and snapshots uncommitted workspace files before making any edits.
+2. **Visual baseline when aesthetics are in scope**
+   When your request covers visual design, new product builds, or redesigns, aligns target users, core tasks, palette/typography intelligence, and live rendered HTML style cards for your sign-off. When you ask strictly for interaction, motion, or usability checks, it skips visual anchoring and starts verifying right away.
+3. **Real-browser capture + blind audit + targeted polish**
+   Captures real multi-screen renders and tests interactions/motion on demand; every round delivers a structured report with real screenshots, quantitative scores, and concrete source fixes while re-capturing only affected screens.
+4. **Clean wrap-up**
+   Consolidates the final design baseline and cleans up intermediate round artifacts once gates pass. Local commits happen only when you explicitly ask for them.
 
-| 维度 | 帮你查什么 | 你怎么一句话触发 |
+---
+
+## Four Equal Review Dimensions (Pick Any 1 or More)
+
+Every dimension is equal and optional — pick a single specialist check or combine several freely depending on your task:
+
+| Dimension | What It Inspects | Example Prompt Phrase |
 | :--- | :--- | :--- |
-| **视觉美学**（默认） | 构图节奏、留白比例、字号层级、质感与深浅主题统一性 | 默认开启 |
-| **页面找茬**（默认） | 裁切、遮挡、溢出、裂图、文案泄露、对齐等细节瑕疵 | 默认开启 |
-| **交互与无障碍** | 弹窗焦点流转、防误关、`Esc` 关闭层级、快速重开与可访问性 | “测下弹窗 / 抽屉 / 表单 / 键盘无障碍” |
-| **动效流畅度** | 进退场过渡是否卡顿掉帧、布局抖动及减弱动态模式兼容 | “检查下过渡动画和流畅度” |
-| **真实任务可用性** | 不看说明能否顺利走完主流程、校验提示、错误恢复与操作负担 | “帮我跑一遍创建 / 设置主流程好不好用” |
+| **Visual Craft** | Layout rhythm, whitespace, typography, light/dark parity, plus clipping, overlap, broken assets, and alignment glitches | "Polish visual hierarchy and fix layout glitches" |
+| **Interaction & Accessibility** | Dialog focus flow, drag-dismiss safety, `Esc` layering, rapid reopen, WCAG checks | "Check modals, drawers, forms, and keyboard accessibility" |
+| **Motion Smoothness** | Enter/exit frame smoothness, layout jitter, reduced-motion compliance | "Inspect transition animations and smoothness" |
+| **Real-Task Usability** | End-to-end flow completion, inline validation, error recovery, cognitive load | "Walk through the create/settings flow and test usability" |
+
+> Want a quick single-focus check? Ask only for motion or modal accessibility, and Front Build runs just that dimension while skipping visual anchoring.
 
 ---
 
 <details>
-<summary><b>进阶：双层 MCP 架构、开发构建与内置来源台账</b></summary>
+<summary><b>Advanced: Dual-Layer MCP Architecture, Local Development & Credits</b></summary>
 
-### 双层 MCP × Workflow 架构
-- **Layer 1 · 薄 MCP 网关（`dist/mcp/server.js`，经 `bin/run-node.cjs` 启动）**：零运行时依赖，仅暴露 6 个粗粒度工具以保护宿主上下文：
-  - `frontbuild_session`：项目定档、脏文件锁定与会话初始化/导入
-  - `frontbuild_anchor`：全新项目梳理（`brief` / `design_search` / `concept_seed` / `visual_picker` / `freeze`）
-  - `frontbuild_capture`：第 2 轮+ 动态剪枝、双泳道夹具抓取、PNG 体检与盲审匿名出包
-  - `frontbuild_judge`：收口 Beat 1 / 源码溯源 / 视觉盲审结果并确定性算分出报
-  - `frontbuild_fix_gate`：Wave A/B 互斥文件所有权校验、Fast Gate 与脏保护复检
-  - `frontbuild_finish`：Spot-Verify 定点复拍签收与加锁原子归档
-- **Layer 2 · TypeScript 引擎与管线（`src/workflows/` + `src/engine/`）**：纯 Node.js 标准库实现 PNG 解码像素 Diff、算分停线、BM25 设计检索引擎、脏保护与三段式报告渲染。
+### Dual-Layer MCP × Workflow Architecture
+- **Layer 1 · Thin MCP Gateway (`dist/mcp/server.js`, launched via `bin/run-node.cjs`)**: Zero runtime dependencies, exposing 6 coarse-grained tools to keep host context lean:
+  - `frontbuild_session`: Project tier detection, dirty-file locking, and session start/resume/import
+  - `frontbuild_anchor`: Greenfield product alignment (`brief` / `design_search` / `concept_seed` / `visual_picker` / `freeze`)
+  - `frontbuild_capture`: Round 2+ incremental pruning, dual-lane fixture execution, PNG sanity checks, and blind packet generation
+  - `frontbuild_judge`: Consolidates Beat 1, source trace, and blind visual evaluations into deterministic scorecards and reports
+  - `frontbuild_fix_gate`: Disjoint Wave A/B file ownership checks, fast gates, and dirty-baseline re-verification
+  - `frontbuild_finish`: Targeted spot-verification and locked atomic baseline archiving
+- **Layer 2 · TypeScript Engine & Pipelines (`src/workflows/` + `src/engine/`)**: Pure Node.js standard-library PNG decoding and pixel diffing, deterministic scoring gates, BM25 design search, dirty-state protection, and 3-section report rendering.
+- **Parallel Subagent Orchestration (`skills/frontbuild/roles/`)**: Self-contained role specs (`fix_worker.md` + per-dimension reviewer roles) enable concurrent Wave A/B disjoint-file edits and multi-slice parallel blind audits.
 
-### 本地源码开发与测试（仅贡献者需要）
+### Local Source Development & Tests (Contributors)
 ```bash
 node bin/run-node.cjs --npm install
 node bin/run-node.cjs --typecheck
@@ -112,15 +116,15 @@ node bin/run-node.cjs --build
 node bin/run-node.cjs --test
 ```
 
-### 内置参考来源
-| 内部路径 | 来源 | 职责 |
+### Bundled References & Credits
+| Internal Path | Source | Role |
 | :--- | :--- | :--- |
-| `skills/frontbuild/anchor/impeccable/` | `impeccable` v4.12.0 | 前置风格铆钉引擎（`concept-seed` / `serve-question` / `shot`） |
-| `skills/frontbuild/anchor/ui-ux-pro-max/` | `ui-ux-pro-max` | 行业配色、字体与 UX 规则 CSV 数据底座（纯 TS BM25 检索） |
-| `skills/frontbuild/rubrics/visual/` | `impeccable/{craft-floor,polish}` + `interface-review` | 视觉美学评审标尺 |
-| `skills/frontbuild/rubrics/micro/` | `web-design-guidelines` + `break-ui` | 细节找茬评审标尺 |
-| `skills/frontbuild/rubrics/lifecycle/` | `better-accessibility` + `accessibility-engineering` + `state-machine` | 交互生命周期与无障碍标尺 |
-| `skills/frontbuild/rubrics/motion/` | `review-animations` + `animation-performance` + `vercel-react-best-practices` | 动效与流畅度排查标尺 |
-| `skills/frontbuild/rubrics/usability/` | `impeccable/critique-rubric` | 任务可用性与认知负荷标尺 |
+| `skills/frontbuild/anchor/impeccable/` | `impeccable` v4.12.0 | Style riveting engine (`concept-seed` / `serve-question` / `shot`) |
+| `skills/frontbuild/anchor/ui-ux-pro-max/` | `ui-ux-pro-max` | Industry palette, typography & UX CSV knowledge base (pure TS BM25 search) |
+| `skills/frontbuild/rubrics/visual/` | `impeccable/{craft-floor,polish}` + `interface-review` | Visual craft rubric |
+| `skills/frontbuild/rubrics/micro/` | `web-design-guidelines` + `break-ui` | Micro-defect rubric |
+| `skills/frontbuild/rubrics/lifecycle/` | `better-accessibility` + `accessibility-engineering` + `state-machine` | Interaction lifecycle & accessibility rubric |
+| `skills/frontbuild/rubrics/motion/` | `review-animations` + `animation-performance` + `vercel-react-best-practices` | Motion & smoothness rubric |
+| `skills/frontbuild/rubrics/usability/` | `impeccable/critique-rubric` | Real-task usability & cognitive-load rubric |
 
 </details>

@@ -19,21 +19,21 @@ import { inlineSchema, validateSchema, type JsonSchema } from '../engine/schema-
 import { RUBRICS } from '../engine/report-gen.js';
 import type { SessionState, FrontbuildSessionInput, Panel, PanelInput, FixtureLanes } from './types.js';
 
-const PANEL_ALIAS: Record<PanelInput, Panel> = {
-  P1: 'P1',
-  P2: 'P2',
-  P3: 'P3',
-  P4: 'P4',
-  P5: 'P5',
-  visual: 'P1',
-  micro: 'P2',
-  lifecycle: 'P3',
-  motion: 'P4',
-  usability: 'P5',
+const PANEL_ALIAS: Record<PanelInput, Panel[]> = {
+  P1: ['P1'],
+  P2: ['P2'],
+  P3: ['P3'],
+  P4: ['P4'],
+  P5: ['P5'],
+  visual: ['P1', 'P2'],
+  micro: ['P2'],
+  lifecycle: ['P3'],
+  motion: ['P4'],
+  usability: ['P5'],
 };
 export function normalizePanels(raw?: PanelInput[]): Panel[] {
   if (!raw?.length) return ['P1', 'P2'];
-  return [...new Set(raw.map((p) => PANEL_ALIAS[p]))];
+  return [...new Set(raw.flatMap((p) => PANEL_ALIAS[p]))];
 }
 function normalizeLanes(lanes?: FixtureLanes): FixtureLanes | undefined {
   if (!lanes) return undefined;
@@ -129,12 +129,12 @@ export function session(input: FrontbuildSessionInput) {
           checkpoint,
         )
       : null;
+    const needsAnchor = state.panels.includes('P1') && !fs.existsSync(anchorPath(root));
     return {
       session: state,
       run_id: round?.run_id,
       tasks: input.action === 'start' ? round?.pending_tasks : undefined,
-      next_action:
-        round?.next_action ?? round?.step ?? (fs.existsSync(anchorPath(root)) ? 'capture' : 'anchor'),
+      next_action: round?.next_action ?? round?.step ?? (needsAnchor ? 'anchor' : 'capture'),
     };
   }
   if (input.action !== 'start') {
@@ -184,9 +184,11 @@ export function session(input: FrontbuildSessionInput) {
   };
   saveSession(state);
   writeJsonAtomic(childPath(home, 'active.json'), { change_id: id });
+  const needsAnchor =
+    mode === 'new' || mode === 'anchor' || (panels.includes('P1') && !fs.existsSync(anchorPath(root)));
   return {
     session: state,
     tier,
-    next_action: mode !== 'new' && fs.existsSync(anchorPath(root)) ? 'capture' : 'anchor',
+    next_action: needsAnchor ? 'anchor' : 'capture',
   };
 }

@@ -18,6 +18,7 @@ const includes = [
   'assets',
   'skills',
   'README.md',
+  'README.zh-CN.md',
   'LICENSE',
 ];
 const scripts = 'skills/frontbuild/anchor/impeccable/scripts/';
