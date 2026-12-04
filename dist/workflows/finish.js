@@ -119,6 +119,12 @@ function freshProbeResults(after, floor, previous) {
     }
     return results;
 }
+function screenBlocker(sanity) {
+    if (sanity?.capture_error)
+        return 'capture_error';
+    if (sanity?.state_ready === false)
+        return 'state_not_ready';
+}
 export async function finish(input, signal) {
     if (input.action === 'archive')
         return withArchiveLock(projectHome(input.project_root), () => archive(input, signal), signal);
@@ -184,8 +190,28 @@ export async function finish(input, signal) {
         throw new Error('Spot verification requires a capture_cmd or fixture supporting --only');
     const stateFile = childPath(dir, 'round_state.json');
     const initialState = fs.existsSync(stateFile) ? readJson(stateFile) : undefined;
+    const round_index = Number(path.basename(dir).slice(1));
+    const receiptFile = childPath(path.dirname(dest), 'verified.json');
+    const stored = fs.existsSync(receiptFile) ? readJson(receiptFile) : undefined;
+    const priorReceipt = stored?.round_index === round_index && stored.run_id === initialState?.run_id ? stored : undefined;
+    // Obligations survive workspace changes. Passing receipts only carry across an unchanged workspace.
+    const required = new Map();
+    const remember = (b) => required.set(JSON.stringify([b.panel, b.subject]), b);
+    for (const b of priorReceipt?.required_passes ?? [])
+        remember(b);
+    // Recover blockers observed before required_passes was introduced.
+    for (const [subject, screen] of Object.entries(priorReceipt?.screens ?? {})) {
+        const code = screenBlocker(screen.sanity);
+        if (code)
+            remember({ code, subject });
+    }
+    for (const [subject, code] of Object.entries(priorReceipt?.screen_blockers ?? {}))
+        remember({ code, subject });
+    for (const p of priorReceipt?.probes ?? [])
+        if (p.status === 'BLOCKER')
+            remember({ code: 'panel_blocker', panel: p.panel, subject: p.id });
     const panels = new Set(session.panels);
-    for (const blocker of initialState?.scorecard?.blockers ?? []) {
+    for (const blocker of [...(initialState?.scorecard?.blockers ?? []), ...required.values()]) {
         if (blocker.code === 'panel_blocker' && blocker.panel)
             panels.add(blocker.panel);
     }
@@ -196,10 +222,8 @@ export async function finish(input, signal) {
         throw new Error('Missing spot capture command');
     const artifact = input.artifact_dir ? path.resolve(root, input.artifact_dir) : dest;
     const reportDir = input.artifact_dir ? childPath(artifactChangeDir(artifact, root, session.change_id), 'spot-verify') : dest;
-    const receiptFile = childPath(path.dirname(dest), 'verified.json');
-    const priorReceipt = fs.existsSync(receiptFile) ? readJson(receiptFile) : undefined;
     const beforeWorkspace = priorReceipt && captureWorkspaceSnapshot(root);
-    const collected = await runLanes(parallel, serial, root, dest, 4, signal);
+    const { combined: collected, publications } = await runLanes(parallel, serial, root, dest, 4, signal);
     const evidenceFiles = new Set();
     const manifests = collected && collected !== afterPath ? [loadManifest(collected, [root], evidenceFiles)] : [];
     let refreshedManifest = false;
@@ -236,7 +260,6 @@ export async function finish(input, signal) {
     if (state?.run_id !== initialState?.run_id)
         throw new Error('Audit run changed during spot verification');
     const run_id = state?.run_id;
-    const round_index = Number(path.basename(dir).slice(1));
     const outputs = [report];
     const screens = Object.fromEntries(pairs.map((p) => [
         p.screen_id,
@@ -259,15 +282,15 @@ export async function finish(input, signal) {
     writeJsonAtomic(childPath(dest, 'pairs.json'), results);
     const sourceFiles = new Set([...beforeManifest.screens, ...after.screens]
         .flatMap((s) => s.source_paths ?? []).map((p) => path.resolve(root, p)));
-    const refreshed = [...spotOutputSnapshot(root, after, evidenceFiles, floor)]
+    const head = revision(root), workspace = captureWorkspaceSnapshot(root);
+    const refreshed = [...spotOutputSnapshot(root, after, evidenceFiles, floor, publications, workspace)]
         .filter(([file, stamp]) => stamp !== previousOutputs?.get(file)).map(([file]) => file);
     const raw = [...(refreshedManifest ? [afterPath] : []), ...refreshed]
         .filter((file) => !sourceFiles.has(file));
     const fixture_paths = generatedProjectPaths(root, raw, priorReceipt?.run_id === run_id ? priorReceipt?.fixture_paths : []);
     const paths = generatedProjectPaths(root, [...outputs, ...raw], state?.generated_paths);
-    const head = revision(root), workspace = captureWorkspaceSnapshot(root);
     const workspace_sha = verifiedWorkspaceSha(workspace, paths, fixture_paths);
-    const sameWorkspace = priorReceipt?.round_index === round_index && priorReceipt.run_id === run_id &&
+    const sameWorkspace = priorReceipt &&
         priorReceipt.head === head && !!beforeWorkspace &&
         priorReceipt.workspace_sha === verifiedWorkspaceSha(beforeWorkspace, initialState?.generated_paths, priorReceipt.fixture_paths) &&
         workspaceSha(beforeWorkspace, paths) === workspaceSha(workspace, paths);
@@ -282,15 +305,19 @@ export async function finish(input, signal) {
             probe_reports[panel] = stageSpotProbeReport(panel, previous, after, dest, root);
         }
     }
-    const screen_blockers = new Map(Object.entries(sameWorkspace ? priorReceipt.screen_blockers ?? {} : {}));
+    const verifiedScreens = { ...(sameWorkspace ? priorReceipt.screens : {}) };
+    for (const id of Object.keys(priorReceipt?.screen_blockers ?? {}))
+        delete verifiedScreens[id];
     for (const s of after.screens) {
-        if (s.sanity?.capture_error)
-            screen_blockers.set(s.screen_id, 'capture_error');
-        else if (s.sanity?.state_ready === false)
-            screen_blockers.set(s.screen_id, 'state_not_ready');
-        else if (selected.includes(s.screen_id))
-            screen_blockers.delete(s.screen_id);
+        const code = screenBlocker(s.sanity);
+        if (code) {
+            remember({ code, subject: s.screen_id });
+            delete verifiedScreens[s.screen_id];
+        }
     }
+    for (const p of probeResults)
+        if (p.status === 'BLOCKER')
+            remember({ code: 'panel_blocker', panel: p.panel, subject: p.id });
     if (state) {
         state.generated_paths = paths;
         writeJsonAtomic(stateFile, state);
@@ -301,16 +328,13 @@ export async function finish(input, signal) {
         verified_at: new Date().toISOString(),
         head, workspace_sha, fixture_paths,
         probe_reports,
-        screen_blockers: Object.fromEntries(screen_blockers),
+        required_passes: [...required.values()],
         probes: [
             ...(sameWorkspace ? priorReceipt.probes ?? [] : []).filter((prior) => !probeResults.some((p) => p.panel === prior.panel && p.id === prior.id)),
             ...probeResults,
         ],
         artifact_dirs: [...new Set([...(sameWorkspace ? priorReceipt.artifact_dirs ?? [] : []), artifact])],
-        screens: {
-            ...(sameWorkspace ? priorReceipt.screens : {}),
-            ...screens,
-        },
+        screens: { ...verifiedScreens, ...screens },
     });
     return { pairs: results, report_path: report, next_action: 'archive' };
 }

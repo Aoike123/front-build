@@ -210,20 +210,15 @@ export function computeRoundScore(
       screen_ids: manifest.screens.filter((s) => s.mapped_motion_probes?.length || mapped.has(s.screen_id)).map((s) => s.screen_id),
     });
   }
+  const usedP2 = new Set<ScoredIssue>();
   if (panels.includes('P1'))
     for (const [sid, v] of visual)
       for (const flaw of v.flaws) {
-        if (
-          !issues.some(
-            (i) =>
-              i.panel === 'P2' && (i.origin === 'product' || i.origin === 'unknown') &&
-              i.screen_ids.includes(sid) &&
-              i.rule_tag === flaw.rule_tag && i.zone === flaw.zone &&
-              i.severity === flaw.severity,
-          )
-        ) {
-          issues.push({ ...flaw, panel: 'P1', origin: 'product', screen_ids: [sid], summary: flaw.detail });
-        }
+        const match = issues.find((i) => i.panel === 'P2' && !usedP2.has(i) &&
+          (i.origin === 'product' || i.origin === 'unknown') && i.screen_ids.includes(sid) &&
+          i.rule_tag === flaw.rule_tag && i.zone === flaw.zone && i.severity === flaw.severity);
+        if (match) usedP2.add(match);
+        else issues.push({ ...flaw, panel: 'P1', origin: 'product', screen_ids: [sid], summary: flaw.detail });
       }
   const product = issues.filter((i) => i.origin === 'product'),
     fixture = issues.filter((i) => i.origin === 'fixture');

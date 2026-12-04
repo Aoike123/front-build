@@ -38,6 +38,7 @@ export interface EvidenceScreen {
 
 export interface EvidenceManifest {
   schema_version: '2.0';
+  fixture_paths?: string[];
   run_id?: string;
   generated_at: string;
   tier: FixtureTier;

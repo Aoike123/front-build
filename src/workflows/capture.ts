@@ -245,9 +245,11 @@ export async function runLanes(
   const lanePaths = isolate
     ? parallel.map((_, i) => childPath(dir, 'lane-' + i + '.manifest.json')) : [];
   const shared = childPath(dir, 'evidence_manifest.json');
+  const publications: string[] = [];
   function collect(paths: string[]) {
     const published = paths.filter((file) => fs.existsSync(file));
     if (!published.length) return false;
+    publications.push(...published);
     if (fs.existsSync(shared)) published.unshift(shared);
     // All publications share a base directory. A serial probe may still need to write a referenced report.
     const manifests = published.map(readManifestFile);
@@ -284,14 +286,17 @@ export async function runLanes(
       await run(c, output);
       if (output && collect([output])) collected = true;
     }
-    return collected ? shared : undefined;
+    return { combined: collected ? shared : undefined, publications };
   } finally {
     signal?.removeEventListener('abort', abort);
   }
 }
 
 export function combineLaneManifests(manifests: EvidenceManifest[], run_id: string): EvidenceManifest {
-  if (manifests.length === 1) return manifests[0];
+  if (manifests.length === 1) {
+    const [manifest] = manifests;
+    return manifest.fixture_paths ? { ...manifest, fixture_paths: [...new Set(manifest.fixture_paths)] } : manifest;
+  }
   const combined: EvidenceManifest = {
     schema_version: '2.0', tier: manifests[0].tier, run_id, generated_at: new Date().toISOString(),
     screens: manifests.flatMap((m) => m.screens),
@@ -305,6 +310,8 @@ export function combineLaneManifests(manifests: EvidenceManifest[], run_id: stri
   }
   for (const key of ['filmstrips', 'flow_shots'] as const)
     combined[key] = [...new Set(manifests.flatMap((m) => m[key] ?? []))];
+  if (manifests.some((m) => m.fixture_paths))
+    combined.fixture_paths = [...new Set(manifests.flatMap((m) => m.fixture_paths ?? []))];
   return combined;
 }
 
@@ -408,9 +415,8 @@ async function captureRound(input: FrontbuildCaptureInput, signal?: AbortSignal)
       ];
     }
     if (
-      (!previousRound?.run_id ? !c.run_id :
-        previousRound.step === 'done' && c.run_id === previousRound.run_id &&
-        matchesEvidenceDigest(prior, previousRound.manifest, previousRound.evidence_digest)) &&
+      previousRound?.step === 'done' && c.run_id === previousRound.run_id &&
+      matchesEvidenceDigest(prior, previousRound.manifest, previousRound.evidence_digest) &&
       c.reusable === true &&
       c.capture_workspace_sha === sha256Hex(JSON.stringify(c.workspace_snapshot)) &&
       c.style_anchor_sha256 === anchorHash &&
@@ -518,7 +524,7 @@ async function captureRound(input: FrontbuildCaptureInput, signal?: AbortSignal)
       fs.unlinkSync(stamp);
     }
   }
-  const collected = await runLanes(parallel, serial, root, dir, max, signal);
+  const { combined: collected } = await runLanes(parallel, serial, root, dir, max, signal);
   const synth =
     prior &&
     active &&

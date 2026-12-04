@@ -865,6 +865,16 @@ test('end-to-end blind audit validates receipts, coverage, frozen trace, scoped 
   const { evidence_digest, ...missingDigest } = previous;
   writeJsonAtomic(previousFile, missingDigest);
   await assert.rejects(capture(nextCapture), /99/);
+  const cacheFile = path.join(ctx.round(1), 'verdict_cache.json');
+  const cache = readJson(cacheFile);
+  const { run_id: cacheRun, ...anonymousCache } = cache;
+  const { run_id: roundRun, ...anonymousRound } = missingDigest;
+  writeJsonAtomic(cacheFile, anonymousCache);
+  for (const digest of [undefined, 'incorrect']) {
+    writeJsonAtomic(previousFile, { ...anonymousRound, evidence_digest: digest });
+    await assert.rejects(capture(nextCapture), /99/);
+  }
+  writeJsonAtomic(cacheFile, cache);
   writeJsonAtomic(previousFile, previous);
   const second = await capture(nextCapture);
   assert.deepEqual(second.tasks, []);
@@ -977,7 +987,8 @@ test('spot verification rejects a new manifest pointing to stale pixels and pres
   fs.writeFileSync(p('s.png'), samples[0]);
   fs.mkdirSync(p('raw'));
   fs.writeFileSync(p('raw/source.ts'), 'export const ready = false;');
-  evidence(ctx, [{ ...shot('ready', 's.png'), sanity: { state_ready: false } }]);
+  fs.writeFileSync(p('raw/unlisted.ts'), 'original');
+  evidence(ctx, [{ ...shot('ready', 's.png'), source_paths: ['raw/source.ts'], sanity: { state_ready: false } }]);
   await auditP1(ctx, { artifact_dir: 'reports' });
   await assert.rejects(finish({ ...base, action: 'archive', user_decision: 'approve' }), /Unresolved blocker/);
   const rawManifest = readJson(p('manifest.json'));
@@ -1035,6 +1046,10 @@ test('spot verification rejects a new manifest pointing to stale pixels and pres
   fs.writeFileSync(p('raw/source.ts'), 'export const ready = false;');
   await assert.rejects(finish({ ...base, action: 'archive', user_decision: 'approve' }), /workspace changed since spot.verif/i);
   fs.writeFileSync(p('s.png'), samples[0]);
+  await finish({ ...spot, capture_cmd: cmd(spot.capture_cmd[2] + 'fs.writeFileSync("raw/unlisted.ts","edited");') });
+  await assert.rejects(finish({ ...base, action: 'archive', user_decision: 'approve' }), /Workspace changed since capture/);
+  fs.writeFileSync(p('raw/unlisted.ts'), 'original');
+  fs.writeFileSync(p('s.png'), samples[0]);
   const artifactRound = p(path.join('reports/frontbuild-shots', sha256Hex(ctx.root).slice(0, 8), 'example/r1'));
   const judgeManifest = path.join(artifactRound, 'artifact_manifest.json');
   const savedManifest = fs.readFileSync(judgeManifest);
@@ -1048,6 +1063,7 @@ test('spot verification rejects a new manifest pointing to stale pixels and pres
   assert.ok(generated.includes('probes/lifecycle.json'));
   assert.ok(generated.includes('probes/modal.png'));
   assert.ok(!generated.includes('raw/source.ts'));
+  assert.ok(!generated.includes('raw/unlisted.ts'));
   assert.ok(fs.existsSync(path.join(artifactRound, 'spot-verify/spot_manifest.json')));
   assert.equal(fs.existsSync(judgeManifest), false);
   await assert.rejects(finish({ ...base, action: 'archive', user_decision: 'approve' }), /Missing required artifact_manifest/);
@@ -1143,21 +1159,49 @@ test('spot verification collects both Playwright lanes in the same round directo
     fs.copyFileSync('skills/frontbuild/templates/fixtures/' + name + '.template.mjs', ctx.p(name + '.mjs'));
   fs.writeFileSync(ctx.p('lane.mjs'), `
     import fs from 'node:fs';
+    import path from 'node:path';
     import Reporter, { frontbuildScreenshot } from './playwright_adapter.mjs';
     const id = process.argv[2];
-    const reporter = new Reporter();
+    const outDir = path.resolve('playwright-output');
+    const probe = path.join(outDir, 'probe.json');
+    const reporter = new Reporter({ outDir, extraReports: id === 'home' ? { lifecycle_report: probe } : {} });
     reporter.onBegin({ workers: 1 });
+    if (id === 'home') {
+      fs.copyFileSync(id + '.png', path.join(outDir, 'probe.png'));
+      fs.writeFileSync(probe, JSON.stringify({ probes: [], shot: 'probe.png' }));
+    }
     await frontbuildScreenshot({
       evaluate: async (_fn, args) => args ? {} : true,
       screenshot: async ({ path }) => fs.writeFileSync(path, fs.readFileSync(id + '.png')),
-    }, { screen_id: id }, { testId: id });
+    }, { screen_id: id }, { testId: id, outDir });
     reporter.onEnd({ status: 'passed' });
+    const published = process.env.FRONTBUILD_MANIFEST_PATH;
+    const manifest = JSON.parse(fs.readFileSync(published));
+    manifest.fixture_paths = ['lane.mjs', id + '.ts'];
+    fs.writeFileSync(published, JSON.stringify(manifest));
   `);
   ids.forEach((id, i) => fs.writeFileSync(ctx.p(id + '.png'), samples[i]));
   evidence(ctx, ids.map((id) => shot(id, id + '.png')));
+  await auditP1(ctx, { fixture_lanes: { parallel: [], serial: [] } });
   const result = await finish({ ...ctx.base, action: 'spot_verify', screen_ids: ids, before_manifest: 'manifest.json' });
   assert.deepEqual(result.pairs.map((p) => p.screen_id), ids);
   result.pairs.forEach((p, i) => assert.deepEqual(fs.readFileSync(p.after), samples[i]));
+  const dir = path.dirname(result.pairs[0].after);
+  assert.deepEqual(readJson(path.join(dir, 'evidence_manifest.json')).fixture_paths, ['lane.mjs', 'home.ts', 'editor.ts']);
+  const generated = readJson(path.join(ctx.round(1), 'round_state.json')).generated_paths;
+  const generatedFile = (file) => assert.ok(generated.includes(path.relative(ctx.root, file).split(path.sep).join('/')), file);
+  for (const [i, id] of ids.entries()) {
+    const publication = path.join(dir, 'lane-' + i + '.manifest.json');
+    const lane = readJson(publication);
+    assert.equal(lane.screens[0].screen_id, id);
+    generatedFile(publication);
+    generatedFile(ctx.p(path.join('playwright-output', sha256Hex(JSON.stringify([lane.run_id])), 'evidence_manifest.json')));
+    generatedFile(lane.screens[0].path);
+  }
+  generatedFile(ctx.p('playwright-output/probe.json'));
+  generatedFile(ctx.p('playwright-output/probe.png'));
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Verified both screens');
+  assert.equal((await finish({ ...ctx.base, action: 'archive', user_decision: 'approve' })).next_action, 'stop');
 });
 
 test('bundled launcher drives concept seeds and visual picker with screenshot fallback', async (t) => {
@@ -1308,6 +1352,8 @@ test('a fresh modal screenshot clears an Esc blocker only after the matching pro
     for (const s of manifest.screens) s.sanity = { state_ready: true };
     if (mode === 'unready') manifest.screens[0].sanity.state_ready = false;
     if (mode === 'extra-error') manifest.screens[1].sanity.capture_error = 'overlay timeout';
+    if (mode === 'missing-sanity') for (const screen of manifest.screens) delete screen.sanity;
+    if (mode === 'partial-sanity') for (const screen of manifest.screens) screen.sanity = { fonts_ready: true };
     if (mode === 'screenshot') delete manifest.lifecycle_report;
     else manifest.lifecycle_report = mode === 'stale' ? path.resolve('.frontbuild/stale.json') : 'probe.json';
     fs.writeFileSync(path.join(dir, 'evidence_manifest.json'), JSON.stringify(manifest));
@@ -1318,7 +1364,8 @@ test('a fresh modal screenshot clears an Esc blocker only after the matching pro
     if (mode === 'screenshot' || mode === 'stale') process.exit(0);
     const row = { probe_id: mode === 'other' ? 'tab' : 'esc', status: mode === 'fail' ? 'FAIL' : mode === 'untested' ? 'UNTESTED' : 'PASS', shot: 'fresh.png' };
     const probes = [row];
-    if (mode === 'new-blocker' || mode === 'recover') probes.push({ probe_id: 'new', status: mode === 'recover' ? 'PASS' : 'BLOCKER' });
+    const next = { 'new-blocker': 'BLOCKER', 'new-untested': 'UNTESTED', 'new-fail': 'FAIL', recover: 'PASS' }[mode];
+    if (next) probes.push({ probe_id: 'new', status: next });
     fs.copyFileSync('fresh.png', path.join(dir, 'fresh.png'));
     fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ probes }));
   `;
@@ -1362,10 +1409,20 @@ test('a fresh modal screenshot clears an Esc blocker only after the matching pro
   };
   await spot('unready');
   await assert.rejects(finish(archive), /state_not_ready modal/);
+  await spot('missing-sanity');
+  await assert.rejects(finish(archive), /state_not_ready modal/);
   await spot('extra-error');
+  await assert.rejects(finish(archive), /capture_error secondary/);
+  await spot('partial-sanity', ['secondary']);
   await assert.rejects(finish(archive), /capture_error secondary/);
   await spot('new-blocker', ['modal', 'secondary']);
   await assert.rejects(finish(archive), /panel_blocker new/);
+  for (const [mode, status] of [['new-untested', 'UNTESTED'], ['new-fail', 'FAIL']]) {
+    await spot(mode);
+    const latest = readJson(path.join(ctx.round(1), 'spot-verify/verified.json'));
+    assert.equal(latest.probes.find((p) => p.panel === 'P3' && p.id === 'new')?.status, status);
+    await assert.rejects(finish(archive), /panel_blocker new/);
+  }
   await spot('recover');
   const current = readJson(path.join(ctx.round(1), 'spot-verify/verified.json'));
   const frozen = readJson(current.probe_reports.P3.path).lifecycle_report;
@@ -1378,6 +1435,7 @@ test('a fresh modal screenshot clears an Esc blocker only after the matching pro
   const baseline = readJson(path.join(published.baseline_dir, 'evidence_manifest.json'));
   const report = path.join(published.baseline_dir, baseline.lifecycle_report);
   const rows = new Map(readJson(report).probes.map((r) => [r.probe_id, r]));
+  assert.equal(rows.get('new').status, 'PASS');
   assert.equal(rows.get('esc').status, 'PASS');
   assert.deepEqual(fs.readFileSync(path.resolve(path.dirname(report), rows.get('esc').shot)), samples[1]);
   assert.deepEqual(fs.readFileSync(path.resolve(path.dirname(report), rows.get('keep').shot)), samples[0]);

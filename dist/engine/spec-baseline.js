@@ -164,11 +164,40 @@ export function generatedProjectPaths(root, files, previous = []) {
     return [...paths].sort();
 }
 // A published manifest and its evidence can live in different directories alongside product code.
-export function spotOutputSnapshot(root, manifest, probeFiles, floor = 0n) {
-    const files = new Set([...probeFiles, ...manifest.screens.map((s) => s.path)].filter((file) => /\.png$/i.test(file)));
-    for (const report of [manifest.lifecycle_report, manifest.motion_report, manifest.flows_report])
-        if (report && /\.json$/i.test(report))
-            files.add(report);
+export function spotOutputSnapshot(root, manifest, probeFiles, floor = 0n, publications = [], workspace = []) {
+    const files = new Set(publications);
+    function addEvidence(m, refs) {
+        for (const file of [...refs, ...m.screens.map((s) => s.path)])
+            if (/\.png$/i.test(file))
+                files.add(file);
+        for (const key of Object.values(probeReports))
+            if (m[key] && /\.json$/i.test(m[key]))
+                files.add(m[key]);
+    }
+    addEvidence(manifest, probeFiles);
+    // Playwright may publish a private manifest outside the round, even for an empty lane.
+    const laneRuns = new Map();
+    for (const publication of publications) {
+        const { run_id } = readJson(publication);
+        if (run_id)
+            laneRuns.set(sha256Hex(JSON.stringify([run_id])), run_id);
+    }
+    if (laneRuns.size)
+        for (const entry of workspace) {
+            const [relative] = JSON.parse(entry);
+            if (path.basename(relative) !== 'evidence_manifest.json')
+                continue;
+            const id = laneRuns.get(path.basename(path.dirname(relative)));
+            const file = path.join(root, relative);
+            if (!id || !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
+                continue;
+            const refs = new Set();
+            const lane = loadManifest(file, [root], refs);
+            if (lane.run_id === id) {
+                files.add(file);
+                addEvidence(lane, refs);
+            }
+        }
     const runHash = manifest.run_id && sha256Hex(JSON.stringify([manifest.run_id]));
     if (runHash)
         for (const screen of manifest.screens) {
@@ -183,7 +212,8 @@ export function spotOutputSnapshot(root, manifest, probeFiles, floor = 0n) {
     const snapshot = new Map();
     for (const file of files) {
         const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-        if (stat?.isFile() && (stat.ctimeNs >= floor || stat.mtimeNs >= floor))
+        // Windows CopyFile can preserve both change and modification times on a new PNG.
+        if (stat?.isFile() && (stat.birthtimeNs >= floor || stat.ctimeNs >= floor || stat.mtimeNs >= floor))
             snapshot.set(file, [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'));
     }
     return snapshot;
@@ -773,31 +803,29 @@ export function auditedEvidence(final, projectRoot) {
     const receipt = stored?.round_index === round && stored.run_id === (state?.run_id ?? cache.run_id) ? stored : undefined;
     const ready = new Set();
     const expected = { ...cache.screen_hashes };
-    for (const screen of manifest.screens) {
-        const sid = screen.screen_id;
-        const item = receipt && Object.hasOwn(receipt.screens, sid)
-            ? receipt.screens[sid]
-            : undefined;
-        const original = sha256Hex(fs.readFileSync(screen.path));
-        if (original !== expected[sid])
+    const audited = new Map(manifest.screens.map((s) => [s.screen_id, s]));
+    for (const [sid, screen] of audited) {
+        if (sha256Hex(fs.readFileSync(screen.path)) !== expected[sid])
             throw new Error('Archived PNG differs from audit: ' + sid);
-        if (item) {
-            const p = assertUnlinked(path.resolve(spot, item.path));
-            const rel = path.relative(spot, p);
-            if (!rel ||
-                rel.startsWith('..' + path.sep) ||
-                rel === '..' ||
-                path.isAbsolute(rel) ||
-                item.before_sha256 !== expected[sid] ||
-                sha256Hex(fs.readFileSync(p)) !== item.sha256)
-                throw new Error('Invalid spot verification receipt: ' + sid);
+    }
+    for (const [sid, item] of Object.entries(receipt?.screens ?? {})) {
+        const screen = audited.get(sid);
+        const p = assertUnlinked(path.resolve(spot, item.path));
+        const rel = path.relative(spot, p);
+        if (!rel || rel.startsWith('..' + path.sep) || rel === '..' || path.isAbsolute(rel) ||
+            (screen && item.before_sha256 !== expected[sid]) ||
+            sha256Hex(fs.readFileSync(p)) !== item.sha256)
+            throw new Error('Invalid spot verification receipt: ' + sid);
+        if (item.sanity?.state_ready === true && !item.sanity.capture_error)
+            ready.add(sid);
+        if (screen) {
             screen.path = p;
             if (item.sanity)
                 screen.sanity = item.sanity;
-            if (item.sanity?.state_ready === true && !item.sanity.capture_error)
-                ready.add(sid);
             expected[sid] = item.sha256;
         }
+    }
+    for (const [sid, screen] of audited) {
         if (screen.sanity?.capture_error)
             throw new Error('Unresolved blocker: capture_error ' + sid);
         if (screen.sanity?.state_ready === false)
@@ -830,7 +858,7 @@ export function auditedEvidence(final, projectRoot) {
     }
     if (!card.blockers && card.blocker_reasons?.length)
         throw new Error('Unresolved blocker: legacy audit requires a new review');
-    for (const blocker of card.blockers ?? []) {
+    for (const blocker of [...(card.blockers ?? []), ...(receipt?.required_passes ?? [])]) {
         if (spotClearsBlocker(blocker, ready, receipt?.probes) &&
             (blocker.code !== 'panel_blocker' || receipt?.probe_reports?.[blocker.panel]))
             continue;

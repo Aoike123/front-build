@@ -152,10 +152,12 @@ export async function runLanes(parallel, serial, root, dir, max, signal) {
     const lanePaths = isolate
         ? parallel.map((_, i) => childPath(dir, 'lane-' + i + '.manifest.json')) : [];
     const shared = childPath(dir, 'evidence_manifest.json');
+    const publications = [];
     function collect(paths) {
         const published = paths.filter((file) => fs.existsSync(file));
         if (!published.length)
             return false;
+        publications.push(...published);
         if (fs.existsSync(shared))
             published.unshift(shared);
         // All publications share a base directory. A serial probe may still need to write a referenced report.
@@ -195,15 +197,17 @@ export async function runLanes(parallel, serial, root, dir, max, signal) {
             if (output && collect([output]))
                 collected = true;
         }
-        return collected ? shared : undefined;
+        return { combined: collected ? shared : undefined, publications };
     }
     finally {
         signal?.removeEventListener('abort', abort);
     }
 }
 export function combineLaneManifests(manifests, run_id) {
-    if (manifests.length === 1)
-        return manifests[0];
+    if (manifests.length === 1) {
+        const [manifest] = manifests;
+        return manifest.fixture_paths ? { ...manifest, fixture_paths: [...new Set(manifest.fixture_paths)] } : manifest;
+    }
     const combined = {
         schema_version: '2.0', tier: manifests[0].tier, run_id, generated_at: new Date().toISOString(),
         screens: manifests.flatMap((m) => m.screens),
@@ -219,6 +223,8 @@ export function combineLaneManifests(manifests, run_id) {
     }
     for (const key of ['filmstrips', 'flow_shots'])
         combined[key] = [...new Set(manifests.flatMap((m) => m[key] ?? []))];
+    if (manifests.some((m) => m.fixture_paths))
+        combined.fixture_paths = [...new Set(manifests.flatMap((m) => m.fixture_paths ?? []))];
     return combined;
 }
 export async function capture(input, signal) {
@@ -313,9 +319,8 @@ async function captureRound(input, signal) {
                 ...new Set([...a, ...b].filter((x) => !a.has(x) || !b.has(x)).map((x) => String(JSON.parse(x)[0]))),
             ];
         }
-        if ((!previousRound?.run_id ? !c.run_id :
-            previousRound.step === 'done' && c.run_id === previousRound.run_id &&
-                matchesEvidenceDigest(prior, previousRound.manifest, previousRound.evidence_digest)) &&
+        if (previousRound?.step === 'done' && c.run_id === previousRound.run_id &&
+            matchesEvidenceDigest(prior, previousRound.manifest, previousRound.evidence_digest) &&
             c.reusable === true &&
             c.capture_workspace_sha === sha256Hex(JSON.stringify(c.workspace_snapshot)) &&
             c.style_anchor_sha256 === anchorHash &&
@@ -398,7 +403,7 @@ async function captureRound(input, signal) {
             fs.unlinkSync(stamp);
         }
     }
-    const collected = await runLanes(parallel, serial, root, dir, max, signal);
+    const { combined: collected } = await runLanes(parallel, serial, root, dir, max, signal);
     const synth = prior &&
         active &&
         !retained.length &&

@@ -310,6 +310,19 @@ test('visual flaws match traced issues by screen, severity, rule and zone across
   assert.deepEqual(card.product_issues.filter((i) => i.screen_ids.includes('B')).map((i) => i.summary), ['Text cut off', 'Overlapping actions']);
 });
 
+test('one traced defect absorbs only one of two major visual flaws in the same zone', () => {
+  const tag = { severity: 'P1', rule_tag: 'R', zone: 'footer' };
+  const visual = [{ screens: [{ screen_id: 'A', ...Object.fromEntries(DIMENSIONS.map((d) => [d, 10])),
+    flaws: [{ ...tag, detail: 'Clipped label' }, { ...tag, detail: 'Overlapping actions' }] }] }];
+  const traced = [{ screen_verdicts: [{ screen_id: 'A', status: 'pass', micro_score: 10 }],
+    traced_defects: [{ ...tag, origin: 'product', screen_ids: ['A'], summary: 'Label text truncated' }] }];
+  const card = computeRoundScore(manifest([screen('A')]), ['P1', 'P2'], visual, traced);
+  assert.deepEqual(card.product_issues.map((i) => [i.panel, i.summary]),
+    [['P2', 'Label text truncated'], ['P1', 'Overlapping actions']]);
+  assert.equal(card.screens[0].product_p1, 2);
+  assert.equal(card.screens[0].composite, 8.7);
+});
+
 test('fields and schema names in each role contract exist in its output schema', () => {
   const dir = 'skills/frontbuild/roles';
   const book = readJson(path.join(dir, 'schemas.json'));
