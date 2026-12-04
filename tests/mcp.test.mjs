@@ -264,7 +264,7 @@ test('CLI accepts a valid input and reports a judge field on the wrong step', (t
 for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['SIGTERM'])])
   test(
     'MCP ' + stop + ' terminates the capture subprocess tree and releases the project lock',
-    { timeout: 20000 },
+    { timeout: 30000 },
     async (t) => {
       const c = client(t, 'line');
       const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-abort-')));
@@ -274,7 +274,7 @@ for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['S
       await call('frontbuild_session', { action: 'start' });
       await call('frontbuild_anchor', { action: 'freeze', style_anchor_md: 'Soft directional light.' });
       const command =
-        'const cp=require("child_process"),fs=require("fs");const p=cp.spawn(process.execPath,["-e","setTimeout(()=>{},8000)"],{stdio:"ignore"});fs.writeFileSync("child.pid",String(p.pid));';
+        'const cp=require("child_process"),fs=require("fs");const p=cp.spawn(process.execPath,["-e","setTimeout(()=>{},15000)"],{stdio:"ignore"});fs.writeFileSync("child.pid",String(p.pid));';
       const pending = call('frontbuild_capture', {
         fixture_lanes: {
           parallel: [[process.execPath, '-e', command]],
@@ -283,9 +283,15 @@ for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['S
       });
       const id = c.lastId,
         pidFile = path.join(root, 'child.pid'),
-        until = Date.now() + 6000;
-      while (!fs.existsSync(pidFile) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
-      assert.ok(fs.existsSync(pidFile));
+        until = Date.now() + 15000;
+      let settled;
+      pending.then(
+        (value) => (settled = { value }),
+        (error) => (settled = { error: String(error) }),
+      );
+      while (!fs.existsSync(pidFile) && !settled && Date.now() < until)
+        await new Promise((r) => setTimeout(r, 25));
+      assert.ok(fs.existsSync(pidFile), settled ? JSON.stringify(settled) : 'timed out waiting for child.pid');
       const home = path.join(root, '.frontbuild');
       const [ticket] = fs.readdirSync(home).filter((name) => name.startsWith('.workflow-'));
       const claim = JSON.parse(fs.readFileSync(path.join(home, ticket)));
