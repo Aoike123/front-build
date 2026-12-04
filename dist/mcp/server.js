@@ -39,7 +39,7 @@ async function handle(frame) {
             return send(id, {
                 protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
                 capabilities: { tools: {} },
-                serverInfo: { name: 'frontbuild', version: '2.1.0' },
+                serverInfo: { name: 'frontbuild', version: '3.0.0' },
             });
         case 'ping':
             return send(id, {});

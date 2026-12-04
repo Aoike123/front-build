@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "front-build",
   "displayName": "Front Build",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "description": "纯 TypeScript 双层 MCP × Workflow 前端 UI/UX 打造与冷启动盲审包：全自然语言零命令记忆，支持全新项目梳理选卡（frontbuild_anchor）、OpenSpec 活规格增量流、Tier 0/1/2 双泳道并发夹具与确定性算分/像素 Diff/图文报告引擎。",
   "author": {
     "name": "Aoike123",
