@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "front-build",
   "displayName": "Front Build",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Zero-dependency TypeScript dual-layer MCP + Workflow frontend UI/UX builder: natural-language intent routing, dedicated greenfield product brief & style riveting (frontbuild_anchor), tiered dual-lane fixture capture, cold-start blind auditing, and OpenSpec baseline archiving.",
   "author": {
     "name": "Aoike123",
