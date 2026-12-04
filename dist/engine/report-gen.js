@@ -136,7 +136,7 @@ export function nextRoundAction(card, mode, auto, round, max) {
     if (mode === 'audit')
         return 'stop';
     if (card.stop_gate_passed)
-        return auto ? 'archive' : 'spot_verify';
+        return auto ? 'archive' : 'await_user_decision';
     return card.plateau_triggered || round >= max ? 'stop' : 'fix_and_continue';
 }
 export function buildDecision(card, contract) {

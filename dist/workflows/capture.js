@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { childPath, createRunId, readJson, runCommand, sha256Hex, writeJsonAtomic, } from '../engine/fs-utils.js';
-import { loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
-import { checkPngSanity, compareRounds } from '../engine/pixel-diff.js';
+import { evidenceDigest, loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
+import { checkPngSanity, compareRounds, stripPngMetadata } from '../engine/pixel-diff.js';
 import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } from '../engine/scoring.js';
 import { copyImages } from '../engine/report-gen.js';
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
@@ -20,8 +20,26 @@ export function revision(root) {
     });
     return r.stdout?.trim() ?? '';
 }
-export const hashes = (m) => Object.fromEntries(m.screens.map((s) => [s.screen_id, sha256Hex(fs.readFileSync(s.path))]));
+function hashScreens(manifest, neutral) {
+    return Object.fromEntries(manifest.screens.map((screen) => {
+        const bytes = fs.readFileSync(screen.path);
+        return [screen.screen_id, sha256Hex(neutral ? stripPngMetadata(bytes) : bytes)];
+    }));
+}
+// The judge compares both the staged visual content and the anonymous copies against these hashes.
+export const hashes = (manifest) => hashScreens(manifest, true);
 export const byId = (m) => Object.fromEntries(m.screens.map((s) => [s.screen_id, s.path]));
+function blindSanity(sanity = {}) {
+    const fields = ['viewport', 'dpr', 'fonts_ready', 'state_ready', 'layout_shift', 'overflow_px', 'contrast_samples'];
+    return Object.fromEntries(fields.flatMap((key) => {
+        const value = sanity[key];
+        if (key === 'viewport' && typeof value === 'string' && /^\d+x\d+$/.test(value))
+            return [[key, value]];
+        if (key === 'contrast_samples' && Array.isArray(value) && value.every(Number.isFinite))
+            return [[key, value]];
+        return typeof value === 'boolean' || Number.isFinite(value) ? [[key, value]] : [];
+    }));
+}
 export function cleanNeutral(state) {
     if (!state.neutral_dir || !fs.existsSync(state.neutral_dir))
         return;
@@ -46,11 +64,7 @@ export function blindScreens(state, slice, telemetry = false) {
             image: childPath(state.neutral_dir, alias.replace('screen-', 'image-') + '.png'),
             theme: s.theme,
             ...(/^\d+x\d+$/.test(s.viewport) ? { viewport: s.viewport } : {}),
-            ...(telemetry
-                ? {
-                    sanity: Object.fromEntries(Object.entries(s.sanity ?? {}).filter(([, v]) => typeof v === 'number' || typeof v === 'boolean')),
-                }
-                : {}),
+            ...(telemetry ? { sanity: blindSanity(s.sanity) } : {}),
         };
     });
 }
@@ -237,7 +251,7 @@ async function captureRound(input, signal) {
                         .map((v) => v.screen_id),
                 ],
             }, session.profile.shared_globs, session.stop_gate.threshold);
-            const oldHashes = hashes(prior);
+            const oldHashes = hashScreens(prior, false);
             pruned = plan.pruned_screens.filter((id) => declared.includes(id) &&
                 oldHashes[id] === c.screen_hashes[id] &&
                 (!panels.includes('P1') || Object.hasOwn(c.p1_screens, id)) &&
@@ -354,7 +368,7 @@ async function captureRound(input, signal) {
         if (manifest[k])
             manifest[k] = manifest[k].map((p) => mapped[p]);
     copyProbeReports(manifest, dir, mapped, false, root);
-    const screenHashes = hashes(manifest), diff = compareRounds(prior ? byId(prior) : {}, byId(manifest), expected);
+    const screenHashes = hashScreens(manifest, false), diff = compareRounds(prior ? byId(prior) : {}, byId(manifest), expected);
     const cached = manifest.screens
         .filter((s) => s.carried_forward &&
         pruned.includes(s.screen_id) &&
@@ -382,14 +396,19 @@ async function captureRound(input, signal) {
         cached_ids: cached,
         cached_probes: cachedProbes,
         cache,
-        screen_hashes: screenHashes,
+        screen_hashes: hashes(manifest),
+        original_screen_hashes: screenHashes,
+        evidence_digest: evidenceDigest(manifest),
         diff,
         changed_files: changed,
         artifact_dir: input.artifact_dir ? path.resolve(root, input.artifact_dir) : dir,
     };
     fs.mkdirSync(neutral, { mode: 0o700 });
     try {
-        fresh.forEach((s, i) => fs.copyFileSync(s.path, childPath(neutral, 'image-' + (i + 1) + '.png')));
+        fresh.forEach((s, i) => {
+            const bytes = stripPngMetadata(fs.readFileSync(s.path));
+            fs.writeFileSync(childPath(neutral, 'image-' + (i + 1) + '.png'), bytes);
+        });
         const tasks = panels.includes('P2')
             ? slices.map((slice) => packet('p2_blind', 'P2', 'p2_blind_phase1', session.locale, {
                 slice_id: slice.slice_id,

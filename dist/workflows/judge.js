@@ -5,7 +5,8 @@ import { childPath, readJson, sha256Hex, skillRoot, writeJsonAtomic, writeTextAt
 import { sanitizeFactsForBlindP1, scrubAnchorPreserveLines } from '../engine/anchor-lint.js';
 import { captureWorkspaceSnapshot, generatedProjectPaths } from '../engine/spec-baseline.js';
 import { computeRoundScore, computePruningPlan } from '../engine/scoring.js';
-import { artifactChangeDir, artifactRoundDir, generateAuditReport, generateRoundReport, nextRoundAction, stageImagesToArtifact } from '../engine/report-gen.js';
+import { artifactChangeDir, artifactRoundDir, buildDecision, generateAuditReport, generateRoundReport, nextRoundAction, stageImagesToArtifact } from '../engine/report-gen.js';
+import { loadManifest, verifyEvidenceDigest } from '../engine/manifest.js';
 import { resolveCatalog } from '../engine/i18n.js';
 import { blindScreens, cleanNeutral, hashes, probeKeys, probeSchemas, reports, revision, } from './capture.js';
 import { sessionState, roundDir, packet, rubricPaths, validateReview } from './session.js';
@@ -95,6 +96,8 @@ export function judge(input) {
     const sliceIds = (panel) => state.panels.includes(panel) ? state.slices.map((s) => s.slice_id) : [];
     const scope = { run_id: state.run_id, round_index: state.round_index };
     function finalizeRound(visual, calibration) {
+        const manifest = loadManifest(childPath(dir, 'evidence_manifest.json'), [dir]);
+        verifyEvidenceDigest(manifest, state.manifest, state.evidence_digest);
         const adjusted = new Set();
         for (const a of calibration.adjustments) {
             if (adjusted.has(a.screen_id) || !state.panels.includes('P1'))
@@ -120,14 +123,19 @@ export function judge(input) {
                 if (ids.length)
                     defects.push({ ...d, screen_ids: ids });
             }
+        let previousCard;
         const history = [];
         for (let i = 1; i < state.round_index; i++) {
             const p = childPath(roundDir(session, i), 'scorecard.json');
-            if (fs.existsSync(p))
-                history.push({ ...readJson(p), round_index: i });
+            if (fs.existsSync(p)) {
+                const prior = readJson(p);
+                history.push({ ...prior, round_index: i });
+                if (i === state.round_index - 1)
+                    previousCard = prior;
+            }
         }
         const probes = state.probes;
-        const card = computeRoundScore(state.manifest, state.panels, [{ slice_id: 'merged', screens: p1, rubrics_loaded: [], cross_screen_notes: [] }], [{ screen_verdicts: micro, traced_defects: defects }], probes.P3, probes.P4, probes.P5, calibration, history.at(-1), history.map((h) => h.global_average), session.stop_gate, state.diff);
+        const card = computeRoundScore(manifest, state.panels, [{ slice_id: 'merged', screens: p1, rubrics_loaded: [], cross_screen_notes: [] }], [{ screen_verdicts: micro, traced_defects: defects }], probes.P3, probes.P4, probes.P5, calibration, previousCard, history.map((h) => h.global_average), session.stop_gate, state.diff);
         const plan = computePruningPlan(card, state.changed_files, state.diff, session.profile.shared_globs, session.stop_gate.threshold);
         const reusable = state.capture_workspace_sha === sha256Hex(JSON.stringify(captureWorkspaceSnapshot(root))) &&
             state.capture_head === revision(root);
@@ -150,10 +158,10 @@ export function judge(input) {
             style_anchor_summary: summarizeAnchor(state.anchor, session.locale),
         };
         const audit = generateAuditReport(card, contract, skillRoot, state.diff, plan);
-        const { screens, filmstrips = [], flow_shots = [] } = state.manifest;
+        const { screens, filmstrips = [], flow_shots = [] } = manifest;
         state.artifact_dir ??= dir;
         const staged = stageImagesToArtifact([...screens.map((screen) => screen.path), ...filmstrips, ...flow_shots], state.artifact_dir, { project_root: root, change_id: session.change_id, run_id: state.run_id, round: state.round_index }, dir);
-        const render = (reportDir) => generateRoundReport(card, state.manifest, contract, skillRoot, state.artifact_dir, state.diff, plan, history, reportDir, staged);
+        const render = (reportDir) => generateRoundReport(card, manifest, contract, skillRoot, state.artifact_dir, state.diff, plan, history, reportDir, staged, previousCard);
         const report = render(dir);
         const artifactDir = path.relative(state.artifact_dir, dir) ? artifactChangeDir(state.artifact_dir, root, session.change_id) : dir;
         const reportPath = childPath(dir, 'report.md'), artifact = childPath(artifactDir, 'frontbuild-r' + state.round_index + '.md');
@@ -175,7 +183,7 @@ export function judge(input) {
             run_id: state.run_id,
             style_anchor_sha256: state.style_anchor_sha256,
             enabled_panels: state.panels,
-            screen_hashes: state.screen_hashes,
+            screen_hashes: state.original_screen_hashes,
             p1_screens: Object.fromEntries(p1.map((v) => [v.screen_id, v])),
             p2_verdicts: Object.fromEntries(micro.map((v) => [v.screen_id, v])),
             p2_traced_defects: defects,
@@ -197,6 +205,7 @@ export function judge(input) {
         const response = checkpoint({
             ...scope,
             scorecard: card,
+            decision: buildDecision(card, contract),
             pruning_plan: plan,
             report_path: reportPath,
             audit_path: auditPath,

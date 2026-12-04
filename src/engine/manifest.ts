@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { EvidenceManifest, Panel } from '../workflows/types.js';
 import {
   canonicalPath,
   childPath,
   readJson,
+  sha256Hex,
   skillRoot,
   writeJsonAtomic,
 } from './fs-utils.js';
@@ -28,6 +30,39 @@ function mapPngRefs(value: unknown, fn: (name: string) => string): unknown {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mapPngRefs(v, fn)]));
   }
   return value;
+}
+
+function evidenceInventory(manifest: EvidenceManifest, identify: (file: string) => string) {
+  return {
+    screens: manifest.screens.map(({ path: png, ...fields }) => ({ ...fields, png: identify(png) })),
+    reports: reports.map((key) => manifest[key] ? identify(manifest[key]) : null),
+    images: images.map((key) => (manifest[key] ?? []).map((file) => identify(file))),
+  };
+}
+
+// Hash the bytes the panels inspect, including lifecycle shots outside the screen inventory.
+export function evidenceDigest(manifest: EvidenceManifest): string {
+  const hashFile = (file: string) => sha256Hex(fs.readFileSync(file));
+  const lifecycleShots: string[] = [];
+  const lifecycle = manifest.lifecycle_report;
+  if (lifecycle) {
+    mapPngRefs(readJson(lifecycle), (name) => {
+      lifecycleShots.push(hashFile(path.resolve(path.dirname(lifecycle), name)));
+      return name;
+    });
+  }
+  const evidence = { ...evidenceInventory(manifest, hashFile), lifecycleShots };
+  return sha256Hex(JSON.stringify(evidence, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+      : value,
+  ));
+}
+
+export function verifyEvidenceDigest(manifest: EvidenceManifest, checkpoint: EvidenceManifest, expected?: string) {
+  if (!expected || !isDeepStrictEqual(evidenceInventory(manifest, path.resolve), evidenceInventory(checkpoint, path.resolve))
+      || evidenceDigest(manifest) !== expected)
+    throw new Error('Frozen evidence differs from audit (evidence digest mismatch); re-capture first');
 }
 function inside(root: string, p: string) {
   const rel = path.relative(root, p);

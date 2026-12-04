@@ -10,8 +10,8 @@ import {
   sha256Hex,
   writeJsonAtomic,
 } from '../engine/fs-utils.js';
-import { loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
-import { checkPngSanity, compareRounds, type DiffReport } from '../engine/pixel-diff.js';
+import { evidenceDigest, loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
+import { checkPngSanity, compareRounds, stripPngMetadata, type DiffReport } from '../engine/pixel-diff.js';
 import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } from '../engine/scoring.js';
 import { copyImages } from '../engine/report-gen.js';
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
@@ -30,6 +30,7 @@ import {
   workRound,
 } from './session.js';
 import type {
+  CaptureSanity,
   Command,
   EvidenceManifest,
   FrontbuildCaptureInput,
@@ -70,6 +71,7 @@ export interface VerdictCache {
   head?: string;
 }
 export interface AuditRound extends RoundState {
+  original_screen_hashes: Record<string, string>;
   panels: Panel[];
   anchor: string;
   style_anchor_sha256: string;
@@ -101,9 +103,25 @@ export function revision(root: string) {
   });
   return r.stdout?.trim() ?? '';
 }
-export const hashes = (m: EvidenceManifest) =>
-  Object.fromEntries(m.screens.map((s) => [s.screen_id, sha256Hex(fs.readFileSync(s.path))]));
+function hashScreens(manifest: EvidenceManifest, neutral: boolean) {
+  return Object.fromEntries(manifest.screens.map((screen) => {
+    const bytes = fs.readFileSync(screen.path);
+    return [screen.screen_id, sha256Hex(neutral ? stripPngMetadata(bytes) : bytes)];
+  }));
+}
+// The judge compares both the staged visual content and the anonymous copies against these hashes.
+export const hashes = (manifest: EvidenceManifest) => hashScreens(manifest, true);
 export const byId = (m: EvidenceManifest) => Object.fromEntries(m.screens.map((s) => [s.screen_id, s.path]));
+
+function blindSanity(sanity: CaptureSanity = {}) {
+  const fields = ['viewport', 'dpr', 'fonts_ready', 'state_ready', 'layout_shift', 'overflow_px', 'contrast_samples'] as const;
+  return Object.fromEntries(fields.flatMap((key): [string, unknown][] => {
+    const value = sanity[key];
+    if (key === 'viewport' && typeof value === 'string' && /^\d+x\d+$/.test(value)) return [[key, value]];
+    if (key === 'contrast_samples' && Array.isArray(value) && value.every(Number.isFinite)) return [[key, value]];
+    return typeof value === 'boolean' || Number.isFinite(value) ? [[key, value]] : [];
+  }));
+}
 export function cleanNeutral(state: AuditRound) {
   if (!state.neutral_dir || !fs.existsSync(state.neutral_dir)) return;
   const temp = fs.realpathSync.native(os.tmpdir());
@@ -128,15 +146,7 @@ export function blindScreens(state: AuditRound, slice: AuditRound['slices'][numb
       image: childPath(state.neutral_dir, alias.replace('screen-', 'image-') + '.png'),
       theme: s.theme,
       ...(/^\d+x\d+$/.test(s.viewport) ? { viewport: s.viewport } : {}),
-      ...(telemetry
-        ? {
-            sanity: Object.fromEntries(
-              Object.entries(s.sanity ?? {}).filter(
-                ([, v]) => typeof v === 'number' || typeof v === 'boolean',
-              ),
-            ),
-          }
-        : {}),
+      ...(telemetry ? { sanity: blindSanity(s.sanity) } : {}),
     };
   });
 }
@@ -346,7 +356,7 @@ async function captureRound(input: FrontbuildCaptureInput, signal?: AbortSignal)
         session.profile.shared_globs,
         session.stop_gate.threshold,
       );
-      const oldHashes = hashes(prior);
+      const oldHashes = hashScreens(prior, false);
       pruned = plan.pruned_screens.filter(
         (id) =>
           declared.includes(id) &&
@@ -486,7 +496,7 @@ async function captureRound(input: FrontbuildCaptureInput, signal?: AbortSignal)
   for (const k of ['flow_shots', 'filmstrips'] as const)
     if (manifest[k]) manifest[k] = manifest[k].map((p) => mapped[p]);
   copyProbeReports(manifest, dir, mapped, false, root);
-  const screenHashes = hashes(manifest),
+  const screenHashes = hashScreens(manifest, false),
     diff = compareRounds(prior ? byId(prior) : {}, byId(manifest), expected);
   const cached = manifest.screens
     .filter(
@@ -522,14 +532,19 @@ async function captureRound(input: FrontbuildCaptureInput, signal?: AbortSignal)
     cached_ids: cached,
     cached_probes: cachedProbes,
     cache,
-    screen_hashes: screenHashes,
+    screen_hashes: hashes(manifest),
+    original_screen_hashes: screenHashes,
+    evidence_digest: evidenceDigest(manifest),
     diff,
     changed_files: changed,
     artifact_dir: input.artifact_dir ? path.resolve(root, input.artifact_dir) : dir,
   };
   fs.mkdirSync(neutral, { mode: 0o700 });
   try {
-    fresh.forEach((s, i) => fs.copyFileSync(s.path, childPath(neutral, 'image-' + (i + 1) + '.png')));
+    fresh.forEach((s, i) => {
+      const bytes = stripPngMetadata(fs.readFileSync(s.path));
+      fs.writeFileSync(childPath(neutral, 'image-' + (i + 1) + '.png'), bytes);
+    });
     const tasks = panels.includes('P2')
       ? slices.map((slice) =>
           packet('p2_blind', 'P2', 'p2_blind_phase1', session.locale, {

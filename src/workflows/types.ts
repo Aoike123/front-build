@@ -1,6 +1,11 @@
 export type FixtureTier = 'tier0' | 'tier1' | 'tier2' | 'legacy';
 
 export interface CaptureSanity {
+  viewport?: string;
+  dpr?: number;
+  layout_shift?: number;
+  overflow_px?: number;
+  contrast_samples?: number | number[];
   fonts_ready?: boolean;
   state_ready?: boolean;
   page_errors?: number;
@@ -320,6 +325,7 @@ export interface SessionState {
   profile: ProjectProfile;
 }
 export interface RoundState {
+  evidence_digest?: string;
   generated_paths?: string[];
   run_id: string;
   round_index: number;
@@ -428,6 +434,7 @@ export type FrontbuildFinishInput = ProjectInput &
       }
     | {
         action: 'archive';
+        user_decision?: 'approve';
         final_round_dir?: string;
         allow_superseded?: boolean;
         run_final_gate?: boolean;

@@ -160,7 +160,7 @@ export function nextRoundAction(
   max: number,
 ): ReportContract['next_action'] {
   if (mode === 'audit') return 'stop';
-  if (card.stop_gate_passed) return auto ? 'archive' : 'spot_verify';
+  if (card.stop_gate_passed) return auto ? 'archive' : 'await_user_decision';
   return card.plateau_triggered || round >= max ? 'stop' : 'fix_and_continue';
 }
 

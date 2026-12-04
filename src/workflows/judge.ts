@@ -12,7 +12,8 @@ import {
 import { sanitizeFactsForBlindP1, scrubAnchorPreserveLines } from '../engine/anchor-lint.js';
 import { captureWorkspaceSnapshot, generatedProjectPaths } from '../engine/spec-baseline.js';
 import { computeRoundScore, computePruningPlan } from '../engine/scoring.js';
-import { artifactChangeDir, artifactRoundDir, generateAuditReport, generateRoundReport, nextRoundAction, stageImagesToArtifact } from '../engine/report-gen.js';
+import { artifactChangeDir, artifactRoundDir, buildDecision, generateAuditReport, generateRoundReport, nextRoundAction, stageImagesToArtifact } from '../engine/report-gen.js';
+import { loadManifest, verifyEvidenceDigest } from '../engine/manifest.js';
 import { resolveCatalog } from '../engine/i18n.js';
 import {
   blindScreens,
@@ -133,6 +134,8 @@ export function judge(input: FrontbuildJudgeInput) {
     state.panels.includes(panel) ? state.slices.map((s) => s.slice_id) : [];
   const scope = { run_id: state.run_id, round_index: state.round_index };
   function finalizeRound(visual: P1VisualSlice[], calibration: P1Calibration) {
+    const manifest = loadManifest(childPath(dir, 'evidence_manifest.json'), [dir]);
+    verifyEvidenceDigest(manifest, state.manifest, state.evidence_digest);
     const adjusted = new Set<string>();
     for (const a of calibration.adjustments) {
       if (adjusted.has(a.screen_id) || !state.panels.includes('P1'))
@@ -155,14 +158,19 @@ export function judge(input: FrontbuildJudgeInput) {
         const ids = d.screen_ids.filter((id) => cached.has(id));
         if (ids.length) defects.push({ ...d, screen_ids: ids });
       }
+    let previousCard: Scorecard | undefined;
     const history: (Scorecard & { round_index: number })[] = [];
     for (let i = 1; i < state.round_index; i++) {
       const p = childPath(roundDir(session, i), 'scorecard.json');
-      if (fs.existsSync(p)) history.push({ ...readJson<Scorecard>(p), round_index: i });
+      if (fs.existsSync(p)) {
+        const prior = readJson<Scorecard>(p);
+        history.push({ ...prior, round_index: i });
+        if (i === state.round_index - 1) previousCard = prior;
+      }
     }
     const probes = state.probes!;
     const card = computeRoundScore(
-      state.manifest,
+      manifest,
       state.panels,
       [{ slice_id: 'merged', screens: p1, rubrics_loaded: [], cross_screen_notes: [] }],
       [{ screen_verdicts: micro, traced_defects: defects }],
@@ -170,7 +178,7 @@ export function judge(input: FrontbuildJudgeInput) {
       probes.P4,
       probes.P5,
       calibration,
-      history.at(-1),
+      previousCard,
       history.map((h) => h.global_average),
       session.stop_gate,
       state.diff,
@@ -204,7 +212,7 @@ export function judge(input: FrontbuildJudgeInput) {
       style_anchor_summary: summarizeAnchor(state.anchor, session.locale),
     };
     const audit = generateAuditReport(card, contract, skillRoot, state.diff, plan);
-    const { screens, filmstrips = [], flow_shots = [] } = state.manifest;
+    const { screens, filmstrips = [], flow_shots = [] } = manifest;
     state.artifact_dir ??= dir;
     const staged = stageImagesToArtifact(
       [...screens.map((screen) => screen.path), ...filmstrips, ...flow_shots],
@@ -214,7 +222,7 @@ export function judge(input: FrontbuildJudgeInput) {
     );
     const render = (reportDir: string) => generateRoundReport(
       card,
-      state.manifest,
+      manifest,
       contract,
       skillRoot,
       state.artifact_dir,
@@ -223,6 +231,7 @@ export function judge(input: FrontbuildJudgeInput) {
       history,
       reportDir,
       staged,
+      previousCard,
     );
     const report = render(dir);
     const artifactDir = path.relative(state.artifact_dir, dir) ? artifactChangeDir(state.artifact_dir, root, session.change_id) : dir;
@@ -245,7 +254,7 @@ export function judge(input: FrontbuildJudgeInput) {
       run_id: state.run_id,
       style_anchor_sha256: state.style_anchor_sha256,
       enabled_panels: state.panels,
-      screen_hashes: state.screen_hashes,
+      screen_hashes: state.original_screen_hashes,
       p1_screens: Object.fromEntries(p1.map((v) => [v.screen_id, v])),
       p2_verdicts: Object.fromEntries(micro.map((v) => [v.screen_id, v])),
       p2_traced_defects: defects,
@@ -267,6 +276,7 @@ export function judge(input: FrontbuildJudgeInput) {
     const response = checkpoint({
       ...scope,
       scorecard: card,
+      decision: buildDecision(card, contract),
       pruning_plan: plan,
       report_path: reportPath,
       audit_path: auditPath,

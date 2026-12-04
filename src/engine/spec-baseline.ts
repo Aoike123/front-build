@@ -16,7 +16,7 @@ import {
   writeTextAtomic,
   writeBytesAtomic,
 } from './fs-utils.js';
-import { loadManifest, copyProbeReports } from './manifest.js';
+import { loadManifest, copyProbeReports, verifyEvidenceDigest } from './manifest.js';
 import { lintStyleAnchor } from './anchor-lint.js';
 import { decodePng } from './pixel-diff.js';
 import { artifactChangeDir, artifactManifestFile, artifactRoundDir, copyImages, type ArtifactKind, type ArtifactManifest } from './report-gen.js';
@@ -27,6 +27,9 @@ import type {
   PublishReceipt,
   EvidenceManifest,
   EvidenceScreen,
+  CaptureSanity,
+  Blocker,
+  ProbeResult,
   FixtureLanes,
   FixtureTier,
   ProjectProfile,
@@ -34,7 +37,7 @@ import type {
   RoundState,
 } from '../workflows/types.js';
 
-import type { VerdictCache } from '../workflows/capture.js';
+import type { Probe, VerdictCache } from '../workflows/capture.js';
 
 const ignored = new Set([
   '.git',
@@ -778,39 +781,21 @@ export interface SpotReceipt {
   workspace_sha?: string;
   head?: string;
   fixture_paths?: string[];
-  screens: Record<string, { path: string; sha256: string; before_sha256: string }>;
+  screens: Record<string, { path: string; sha256: string; before_sha256: string; sanity?: CaptureSanity }>;
+  probes?: { panel: Probe; id: string; status: ProbeResult['status'] }[];
 }
 
-// Resolve each blocker back to its audited screen set. Removed screens and
-// unmapped blockers require another audit and cannot be cleared by a spot shot.
-function blockerScreens(reason: string, card: Scorecard, cache: VerdictCache) {
-  const ids = new Set<string>();
-  for (const s of card.screens) {
-    if (
-      reason === 'P2 blocked: ' + s.screen_id ||
-      reason === s.screen_id + ': state_ready is false' ||
-      (s.sanity?.capture_error && reason === s.screen_id + ': capture_error: ' + s.sanity.capture_error)
-    )
-      ids.add(s.screen_id);
-  }
-  for (const [panel, result] of Object.entries(cache.probes ?? {})) {
-    const entries = 'flow_results' in result ? result.flow_results : result.probe_results;
-    for (const entry of entries) {
-      const key = 'flow_id' in entry ? entry.flow_id : entry.probe_id;
-      if (entry.status === 'BLOCKER' && reason === panel + ' BLOCKER: ' + key) {
-        entry.mapped_screens.forEach((id) => ids.add(id));
-        const mapped =
-          panel === 'P3'
-            ? 'mapped_lifecycle_probes'
-            : panel === 'P4'
-              ? 'mapped_motion_probes'
-              : 'mapped_flows';
-        for (const s of card.screens) if (s[mapped]?.includes(key)) ids.add(s.screen_id);
-      }
-    }
-  }
-  return [...ids];
+export function spotClearsBlocker(blocker: Blocker, ready: ReadonlySet<string>, probes: SpotReceipt['probes']) {
+  if (blocker.code === 'state_not_ready' || blocker.code === 'capture_error') return ready.has(blocker.subject);
+  return blocker.code === 'panel_blocker' && !!probes?.some((p) =>
+    p.panel === blocker.panel && p.id === blocker.subject && p.status === 'PASS');
 }
+
+function requireLegacyAudit(manifest: EvidenceManifest, cache: VerdictCache) {
+  if (manifest.tier !== 'legacy' || cache.run_id !== undefined || manifest.run_id !== undefined)
+    throw new Error('Archive requires round_state.json for this audit');
+}
+
 export function auditedEvidence(final: string, projectRoot: string) {
   const card = readJson<Scorecard>(childPath(final, 'scorecard.json'));
   const cache = readJson<VerdictCache>(childPath(final, 'verdict_cache.json'));
@@ -829,10 +814,12 @@ export function auditedEvidence(final: string, projectRoot: string) {
     throw new Error('Archive requires zero unresolved P0 issues');
   if (state?.scorecard && !isDeepStrictEqual(state.scorecard, card))
     throw new Error('Scorecard differs from the completed audit');
-  if (state && 'screen_hashes' in state && !isDeepStrictEqual(state.screen_hashes, cache.screen_hashes))
+  if (state && 'original_screen_hashes' in state && !isDeepStrictEqual(state.original_screen_hashes, cache.screen_hashes))
     throw new Error('Verdict cache differs from the completed audit');
   const probeFiles = new Set<string>();
   const manifest = loadManifest(childPath(final, 'evidence_manifest.json'), [projectRoot], probeFiles);
+  if (state) verifyEvidenceDigest(manifest, state.manifest, state.evidence_digest);
+  else requireLegacyAudit(manifest, cache);
   const sorted = (ids: string[]) => JSON.stringify(ids.sort());
   const ids = sorted(manifest.screens.map((s) => s.screen_id));
   if (
@@ -843,19 +830,18 @@ export function auditedEvidence(final: string, projectRoot: string) {
     throw new Error('Archive audit screen coverage mismatch');
   const spot = childPath(final, 'spot-verify');
   const file = childPath(spot, 'verified.json');
-  const receipt = fs.existsSync(file) ? readJson<SpotReceipt>(file) : undefined;
-  const verified = new Set<string>();
+  const stored = fs.existsSync(file) ? readJson<SpotReceipt>(file) : undefined;
+  const receipt = stored?.round_index === round && stored.run_id === (state?.run_id ?? cache.run_id) ? stored : undefined;
+  const ready = new Set<string>();
   const expected = { ...cache.screen_hashes };
   for (const screen of manifest.screens) {
     const sid = screen.screen_id;
     const item =
-      receipt?.round_index === round &&
-      receipt.run_id === (state?.run_id ?? cache.run_id) &&
-      Object.hasOwn(receipt.screens, sid)
+      receipt && Object.hasOwn(receipt.screens, sid)
         ? receipt.screens[sid]
         : undefined;
     const original = sha256Hex(fs.readFileSync(screen.path));
-    if (original !== expected[sid] && original !== item?.sha256)
+    if (original !== expected[sid])
       throw new Error('Archived PNG differs from audit: ' + sid);
     if (item) {
       const p = assertUnlinked(path.resolve(spot, item.path));
@@ -870,14 +856,16 @@ export function auditedEvidence(final: string, projectRoot: string) {
       )
         throw new Error('Invalid spot verification receipt: ' + sid);
       screen.path = p;
+      if (item.sanity) screen.sanity = item.sanity;
+      if (item.sanity?.state_ready === true && !item.sanity.capture_error) ready.add(sid);
       expected[sid] = item.sha256;
-      verified.add(sid);
     }
   }
-  for (const reason of card.blocker_reasons) {
-    const screens = blockerScreens(reason, card, cache);
-    if (!screens.length || !screens.every((id) => verified.has(id)))
-      throw new Error('Unresolved blocker: ' + reason);
+  if (!card.blockers && card.blocker_reasons?.length)
+    throw new Error('Unresolved blocker: legacy audit requires a new review');
+  for (const blocker of card.blockers ?? []) {
+    if (spotClearsBlocker(blocker, ready, receipt?.probes)) continue;
+    throw new Error('Unresolved blocker: ' + blocker.code + ' ' + blocker.subject);
   }
   const probe_hashes = Object.fromEntries([...probeFiles].sort().map((p) => [p, sha256Hex(fs.readFileSync(p))]));
   return { manifest, expected, probe_hashes, run_id: state?.run_id ?? cache.run_id ?? null };
@@ -911,8 +899,11 @@ export function latestCompletedRound(change: string) {
   return numberedRounds(rounds).find((n) => {
     const dir = childPath(rounds, 'r' + n);
     const state = childPath(dir, 'round_state.json');
-    return fs.existsSync(state) ? readJson<RoundState>(state).step === 'done'
-      : fs.existsSync(childPath(dir, 'scorecard.json')) && fs.existsSync(childPath(dir, 'verdict_cache.json'));
+    if (fs.existsSync(state)) return readJson<RoundState>(state).step === 'done';
+    const cache = childPath(dir, 'verdict_cache.json');
+    if (!fs.existsSync(childPath(dir, 'scorecard.json')) || !fs.existsSync(cache)) return false;
+    requireLegacyAudit(readJson(childPath(dir, 'evidence_manifest.json')), readJson(cache));
+    return true;
   });
 }
 export function validateArchiveRound(change: string, finalRoundDir: string, allowSuperseded = false) {

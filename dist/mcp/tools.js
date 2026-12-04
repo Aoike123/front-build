@@ -139,6 +139,7 @@ const definitions = {
                 after_manifest: str,
             }, ['screen_ids']),
             action('archive', {
+                user_decision: { ...choice('approve'), description: 'Explicit approval required for non-auto sessions.' },
                 final_round_dir: str,
                 allow_superseded: { ...bool, description: 'Allow an earlier round only if the latest completed round has zero P0 issues and no blockers.' },
                 run_final_gate: { ...bool, description: 'Configured final gates always run on archive. False is allowed only when no commands are configured.' },
