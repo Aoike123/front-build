@@ -2,14 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { childPath, createRunId, readJson, runCommand, sha256Hex, writeJsonAtomic, } from '../engine/fs-utils.js';
+import { childPath, createRunId, readJson, runCommand, sha256Hex, writeJsonAtomic, writeBytesAtomic, } from '../engine/fs-utils.js';
 import { evidenceDigest, loadManifest, mergePrunedManifest, copyProbeReports, SCREEN_ID_RE } from '../engine/manifest.js';
 import { checkPngSanity, compareRounds, stripPngMetadata } from '../engine/pixel-diff.js';
 import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } from '../engine/scoring.js';
 import { copyImages } from '../engine/report-gen.js';
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
-import { captureWorkspaceSnapshot, inspectBaseline, withArchiveLock } from '../engine/spec-baseline.js';
-import { anchorPath, checkpointArchivedRound, inProject, normalizePanels, packet, positive, projectHome, roundDir, saveSession, sessionState, workRound, } from './session.js';
+import { captureWorkspaceSnapshot, withArchiveLock, workspaceSha } from '../engine/spec-baseline.js';
+import { anchorPath, inProject, normalizePanels, packet, positive, projectHome, roundDir, saveSession, sessionState, } from './session.js';
+import { workflowState, assertAllowed } from './state.js';
+import { verifiedFix } from './fix-gate.js';
 export const reports = { P3: 'lifecycle_report', P4: 'motion_report', P5: 'flows_report' };
 export const probeSchemas = { P3: 'p3_lifecycle', P4: 'p4_motion', P5: 'p5_usability' };
 export const probeKeys = Object.keys(reports);
@@ -176,14 +178,24 @@ export async function capture(input, signal) {
 }
 async function captureRound(input, signal) {
     const session = sessionState(input), root = session.project_root;
-    if (session.archived_round === undefined) {
-        const { archived } = inspectBaseline(projectHome(root), session.change_id);
-        if (archived)
-            checkpointArchivedRound(session, archived.receipt.final_round);
-    }
-    if (session.archived_round !== undefined)
-        throw new Error('Change already archived at round ' + session.archived_round);
-    const n = workRound(session, input.round_index), dir = roundDir(session, n);
+    const { phase, target, archivedRound } = workflowState(session);
+    if (phase === 'archived')
+        throw new Error('Change already archived at round ' + archivedRound);
+    assertAllowed(phase, 'capture');
+    const n = positive(input.round_index ?? target, 'round_index');
+    if (n > session.max_rounds || (session.mode === 'audit' && n > 1))
+        throw new Error('Capture exceeds round limit');
+    const decisionRound = phase === 'awaiting_user_decision' && n === target + 1;
+    if (n !== target && !decisionRound)
+        throw new Error('Unexpected capture round ' + n);
+    const currentDir = roundDir(session, n);
+    const previousState = n > 1 ? childPath(roundDir(session, n - 1), 'round_state.json') : undefined;
+    const needsFix = session.mode === 'polish' && previousState && fs.existsSync(previousState) &&
+        readJson(previousState).next_action === 'fix_and_continue';
+    if ((needsFix || fs.existsSync(childPath(currentDir, 'ownership.json'))) && !verifiedFix(root, currentDir))
+        throw new Error('Workspace changed since fix verification');
+    const run_id = createRunId();
+    const dir = childPath(childPath(currentDir, 'runs'), run_id);
     const panels = input.enabled_panels ? normalizePanels(input.enabled_panels) : session.panels;
     normalizeWeights(panels);
     const max = positive(input.max_concurrency ?? 4, 'max_concurrency'), sliceSize = positive(input.max_per_slice ?? 10, 'max_per_slice');
@@ -200,6 +212,19 @@ async function captureRound(input, signal) {
     const prior = fs.existsSync(priorPath) ? loadManifest(priorPath, [root]) : undefined;
     const currentWorkspace = captureWorkspaceSnapshot(root);
     const currentHead = revision(root);
+    const statePath = childPath(currentDir, 'round_state.json');
+    const oldState = fs.existsSync(statePath) ? readJson(statePath) : undefined;
+    const request = { ...input, project_root: root, change_id: session.change_id, round_index: n };
+    const requestDigest = (workspace, head) => sha256Hex(JSON.stringify([request, workspace, head, anchorHash], (_k, v) => v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((key) => [key, v[key]])) : v));
+    // Reports and spot evidence can be published inside the project after capture.
+    if (oldState?.request_digest &&
+        oldState.request_digest === requestDigest(oldState.capture_workspace_snapshot, currentHead) &&
+        workspaceSha(currentWorkspace, oldState.generated_paths) ===
+            workspaceSha(oldState.capture_workspace_snapshot, oldState.generated_paths))
+        return { run_id: oldState.run_id, round_index: n, tasks: oldState.pending_tasks ?? [],
+            next_action: oldState.next_action ?? oldState.step,
+            ...(oldState.step === 'trace' ? { evidence_key: oldState.trace_key ?? oldState.run_id } : {}) };
     const ids = input.declared_screens?.map((s) => (typeof s === 'string' ? s : s.screen_id));
     const expected = input.expected_changed ?? [];
     const declared = [
@@ -295,8 +320,6 @@ async function captureRound(input, signal) {
     const format = (l) => formatLaneCommands(l, panels, dir, active, retained, cachedProbes);
     const parallel = format(lanes.parallel), serial = format(lanes.serial);
     fs.mkdirSync(dir, { recursive: true });
-    const statePath = childPath(dir, 'round_state.json');
-    const oldState = fs.existsSync(statePath) ? readJson(statePath) : undefined;
     const supplied = input.manifest_path ? inProject(root, input.manifest_path) : undefined;
     const manifestFile = supplied ?? childPath(dir, 'evidence_manifest.json');
     const executes = parallel.length + serial.length > 0;
@@ -377,12 +400,14 @@ async function captureRound(input, signal) {
     const fresh = manifest.screens.filter((s) => !cached.includes(s.screen_id));
     const aliases = Object.fromEntries(fresh.map((s, i) => [s.screen_id, 'screen-' + (i + 1)]));
     const slices = buildSemanticSlices(fresh.map((s) => ({ ...s, screen_id: aliases[s.screen_id] })), sliceSize).map(({ slice_id, screen_ids }) => ({ slice_id, screen_ids }));
-    const run_id = createRunId(), neutral = childPath(fs.realpathSync.native(os.tmpdir()), 'frontbuild-visual-' + run_id);
+    const neutral = childPath(fs.realpathSync.native(os.tmpdir()), 'frontbuild-visual-' + run_id);
     const capturedWorkspace = captureWorkspaceSnapshot(root);
+    const capturedHead = revision(root);
     const state = {
+        request_digest: requestDigest(capturedWorkspace, capturedHead),
         capture_workspace_snapshot: capturedWorkspace,
         capture_workspace_sha: sha256Hex(JSON.stringify(capturedWorkspace)),
-        capture_head: revision(root),
+        capture_head: capturedHead,
         round_index: n,
         run_id,
         manifest,
@@ -401,7 +426,7 @@ async function captureRound(input, signal) {
         evidence_digest: evidenceDigest(manifest),
         diff,
         changed_files: changed,
-        artifact_dir: input.artifact_dir ? path.resolve(root, input.artifact_dir) : dir,
+        artifact_dir: input.artifact_dir ? path.resolve(root, input.artifact_dir) : currentDir,
     };
     fs.mkdirSync(neutral, { mode: 0o700 });
     try {
@@ -428,15 +453,60 @@ async function captureRound(input, signal) {
         writeJsonAtomic(childPath(dir, 'evidence_manifest.json'), manifest);
         writeJsonAtomic(childPath(dir, 'pixel_diff.json'), diff);
         state.pending_tasks = tasks;
-        writeJsonAtomic(statePath, state);
-        session.round_index = n;
-        saveSession(session);
-        if (oldState)
+        state.capture_tasks = tasks;
+        const manifestPointer = childPath(currentDir, 'evidence_manifest.json');
+        const priorManifest = fs.existsSync(manifestPointer) ? fs.readFileSync(manifestPointer) : undefined;
+        const priorState = oldState && fs.readFileSync(statePath);
+        const journal = childPath(currentDir, 'capture_pending.json');
+        writeJsonAtomic(journal, { pid: process.pid, prior_manifest: priorManifest?.toString('base64') ?? null });
+        let manifestSwitched = false, stateSwitched = false;
+        try {
+            writeJsonAtomic(manifestPointer, manifest);
+            manifestSwitched = true;
+            writeJsonAtomic(statePath, state);
+            stateSwitched = true;
+            session.round_index = n;
+            saveSession(session);
+        }
+        catch (error) {
+            if (stateSwitched) {
+                if (priorState)
+                    writeBytesAtomic(statePath, priorState);
+                else
+                    fs.unlinkSync(statePath);
+            }
+            if (manifestSwitched) {
+                if (priorManifest)
+                    writeBytesAtomic(manifestPointer, priorManifest);
+                else
+                    fs.unlinkSync(manifestPointer);
+            }
+            fs.unlinkSync(journal);
+            throw error;
+        }
+    }
+    catch (error) {
+        // A second I/O failure during rollback can leave this run committed.
+        // Retain its anonymous images for the journal recovery in that case.
+        if (!fs.existsSync(statePath) || readJson(statePath).run_id !== run_id)
+            cleanNeutral(state);
+        throw error;
+    }
+    const cleanup_pending = [];
+    try {
+        fs.unlinkSync(childPath(currentDir, 'capture_pending.json'));
+    }
+    catch {
+        cleanup_pending.push('capture_pending.json');
+    }
+    if (oldState) {
+        try {
             cleanNeutral(oldState);
-        return { run_id, round_index: n, tasks, next_action: 'beat1' };
+        }
+        catch {
+            cleanup_pending.push(oldState.neutral_dir);
+        }
     }
-    catch (e) {
-        cleanNeutral(state);
-        throw e;
-    }
+    return { run_id, round_index: n, tasks: state.pending_tasks, next_action: 'beat1',
+        ...(cleanup_pending.length ? { cleanup_pending } : {}) };
 }

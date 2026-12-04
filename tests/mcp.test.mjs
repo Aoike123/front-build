@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -16,9 +17,10 @@ const names = [
   'frontbuild_finish',
 ];
 // Parse the wire independently from the server's implementation.
-function client(t, framing) {
+function client(t, framing, { env = process.env, onProgress } = {}) {
   const child = spawn(process.execPath, ['bin/run-node.cjs', 'dist/mcp/server.js'], {
     cwd: root,
+    env,
     stdio: 'pipe',
     windowsHide: true,
   });
@@ -54,6 +56,10 @@ function client(t, framing) {
       }
       const message = JSON.parse(json);
       assert.equal(message.jsonrpc, '2.0');
+      if (message.method === 'notifications/progress' && onProgress) {
+        onProgress(message.params);
+        continue;
+      }
       assert.ok(pending.has(message.id), 'unexpected notification response');
       pending.get(message.id).resolve(message);
       pending.delete(message.id);
@@ -131,6 +137,7 @@ for (const framing of ['line', 'length'])
         -32602,
       );
       assert.equal((await tool('frontbuild_anchor', { action: 'freeze' })).error.code, -32602);
+      assert.equal((await tool('frontbuild_judge', { step: 'trace', run_id: 'run', p2_traced: [] })).error.code, -32602);
       assert.equal((await tool('unknown', {})).error.code, -32602);
       assert.equal((await c.request('unknown')).error.code, -32601);
       assert.equal((await c.malformed()).error.code, -32700);
@@ -182,6 +189,12 @@ for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['S
         until = Date.now() + 6000;
       while (!fs.existsSync(pidFile) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
       assert.ok(fs.existsSync(pidFile));
+      const home = path.join(root, '.frontbuild');
+      const [ticket] = fs.readdirSync(home).filter((name) => name.startsWith('.workflow-'));
+      const claim = JSON.parse(fs.readFileSync(path.join(home, ticket)));
+      assert.ok(Number.isInteger(claim.pid) && Number.isFinite(claim.createdAt));
+      assert.equal(ticket, '.workflow-' + claim.pid + '-' + claim.nonce);
+      assert.ok(claim.child_pgids.length && claim.child_pgids.every((pid) => Number.isInteger(pid) && pid > 0));
       if (stop === 'EOF') c.end();
       else if (stop === 'SIGTERM') c.signal();
       else c.notify('notifications/cancelled', { requestId: id });
@@ -209,3 +222,62 @@ for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['S
       assert.equal(alive, false);
     },
   );
+
+test('project ticket with a dead owner remains until its child group exits', async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-ticket-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const c = client(t, 'line');
+  const start = (id) => c.request('tools/call', { name: 'frontbuild_session',
+    arguments: { project_root: dir, action: 'start', change_id: id } });
+  assert.equal((await start('first')).result.isError, false);
+  const owner = spawn(process.execPath, ['-e', ''], { windowsHide: true });
+  const pid = owner.pid;
+  await once(owner, 'close');
+  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},15000)'], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'ignore',
+  });
+  const closed = once(child, 'close');
+  t.after(() => { if (child.exitCode === null && !child.killed) child.kill(); });
+  const nonce = randomUUID();
+  const ticket = path.join(dir, '.frontbuild', '.workflow-' + pid + '-' + nonce);
+  fs.writeFileSync(ticket, JSON.stringify({ pid, createdAt: Date.now(), nonce, child_pgids: [child.pid] }));
+  assert.equal((await start('second')).result.isError, true);
+  assert.ok(fs.existsSync(ticket));
+  child.kill();
+  await closed;
+  assert.equal((await start('second')).result.isError, false);
+  assert.equal(fs.existsSync(ticket), false);
+});
+
+test('picker sends its URL before waiting and revalidates the active change on answer', { timeout: 30000 }, async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-picker-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const windows = process.platform === 'win32';
+  const program = path.join(dir, 'picker.cjs');
+  const stub = path.join(dir, windows ? 'picker.cmd' : 'picker');
+  fs.writeFileSync(program, [
+    'const fs=require("fs");',
+    'if (process.argv.includes("--start")) console.log("URL http://localhost:9000 KEY pick");',
+    'else { const timer=setInterval(()=>{ if(fs.existsSync("answer")) { clearInterval(timer); console.log(\'ANSWER {"optionId":"A"}\'); } },25); }',
+  ].join('\n'));
+  fs.writeFileSync(stub, windows ? '@echo off\r\n"' + process.execPath + '" "%~dp0picker.cjs" %*\r\n'
+    : '#!/bin/sh\nexec node "$(dirname "$0")/picker.cjs" "$@"\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, 'mocks'));
+  fs.writeFileSync(path.join(dir, 'payload.json'), '{}');
+  let reportReady;
+  const progress = new Promise((resolve) => { reportReady = resolve; });
+  const c = client(t, 'line', { env: { ...process.env, IMPECCABLE_BIN: stub }, onProgress: reportReady });
+  const tool = (name, args, meta) => c.request('tools/call', { name,
+    arguments: { project_root: dir, ...args }, _meta: meta });
+  await tool('frontbuild_session', { action: 'start', change_id: 'first' });
+  const pending = tool('frontbuild_anchor', { action: 'visual_picker', mocks_dir: 'mocks', payload_path: 'payload.json', wait: true },
+    { progressToken: 'picker' });
+  const event = await Promise.race([progress, pending.then((reply) => { throw Error(JSON.stringify(reply)); })]);
+  assert.equal(event.progressToken, 'picker');
+  assert.deepEqual(JSON.parse(event.message), { key: 'pick', url: 'http://localhost:9000' });
+  const poll = await tool('frontbuild_anchor', { action: 'visual_picker', key: 'pick', wait: false });
+  assert.equal(JSON.parse(poll.result.content[0].text).next_action, 'visual_picker');
+  assert.equal((await tool('frontbuild_session', { action: 'start', change_id: 'second' })).result.isError, false);
+  fs.writeFileSync(path.join(dir, 'answer'), 'ready');
+  assert.match((await pending).result.content[0].text, /Stale picker answer/);
+});

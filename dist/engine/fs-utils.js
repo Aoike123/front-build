@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -86,6 +87,96 @@ export function sha256Hex(value) {
 export function createRunId() {
     return randomUUID();
 }
+// Scope subprocess registrations to the workflow that owns the project ticket.
+export const workflowChildren = new AsyncLocalStorage();
+export function processExists(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (err) {
+        if (err.code === 'ESRCH')
+            return false;
+        if (err.code === 'EPERM')
+            return true;
+        throw err;
+    }
+}
+export function childGroupExists(pid) {
+    if (process.platform === 'win32')
+        return processExists(pid);
+    if (!processExists(-pid))
+        return false;
+    if (process.platform !== 'linux')
+        return true;
+    // Orphaned zombies still answer kill(0) until init reaps them.
+    for (const name of fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
+        try {
+            const stat = fs.readFileSync('/proc/' + name + '/stat', 'utf8');
+            const [status, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+            if (Number(group) === pid && status !== 'Z' && status !== 'X')
+                return true;
+        }
+        catch (error) {
+            if (error.code !== 'ENOENT')
+                return true;
+        }
+    }
+    return false;
+}
+// taskkill /T cannot follow a grandchild once its immediate parent has exited.
+// Closing the supervisor's job handle also terminates those orphaned processes.
+const windowsWorkflowJob = `Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class WorkflowJob {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetInformationJobObject(IntPtr job, int info, byte[] value, int size);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  public static void Attach() {
+    var job = CreateJobObject(IntPtr.Zero, null);
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION starts with two LARGE_INTEGERs,
+    // then LimitFlags. JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is 0x2000.
+    var limits = new byte[IntPtr.Size == 8 ? 144 : 112];
+    BitConverter.GetBytes(0x2000).CopyTo(limits, 16);
+    if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, limits, limits.Length)
+        || !AssignProcessToJobObject(job, new IntPtr(-1)))
+      throw new Win32Exception(Marshal.GetLastWin32Error());
+    // The supervisor owns the only job handle until it exits.
+  }
+}
+'@
+[WorkflowJob]::Attach()`;
+// Launch the command only after the workflow ticket contains its supervisor PID.
+// Windows Start-Process -Wait tracks the process tree in a job. The supervisor
+// remains addressable even when the top-level fixture exits before its workers.
+function supervised(program, args, shell, service) {
+    if (process.platform !== 'win32') {
+        const command = shell ? ['/bin/sh', '-c', program] : [program, ...args];
+        return { program: '/bin/sh', args: ['-c', 'read -r permit && exec "$@"', 'frontbuild', ...command], permit: 'go\n' };
+    }
+    const quote = (arg) => '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+    const executable = shell ? process.env.ComSpec ?? 'cmd.exe' : program;
+    const argumentsLine = shell ? '/d /s /c "' + program + '"' : args.map(quote).join(' ');
+    const payload = Buffer.from(JSON.stringify({ executable, argumentsLine }), 'utf8').toString('base64');
+    const script = [
+        "$ErrorActionPreference = 'Stop'",
+        '$line = [Console]::ReadLine()',
+        'if (!$line) { exit 1 }',
+        service ? '' : windowsWorkflowJob,
+        '$cmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json',
+        '$opts = @{ FilePath = $cmd.executable; NoNewWindow = $true; PassThru = $true }',
+        'if ($cmd.argumentsLine) { $opts.ArgumentList = $cmd.argumentsLine }',
+        service ? '$p = Start-Process @opts; $p.WaitForExit()' : '$p = Start-Process @opts -Wait',
+        'exit $p.ExitCode',
+    ].join('\n');
+    return { program: path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+        args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], permit: payload + '\n' };
+}
 export function runCommand(cmd, cwd, opts = {}) {
     return new Promise((resolve, reject) => {
         opts.signal?.throwIfAborted();
@@ -124,19 +215,31 @@ export function runCommand(cmd, cwd, opts = {}) {
                 }
             }
         }
-        const child = spawn(program, args, {
+        const register = workflowChildren.getStore();
+        const launch = register ? supervised(program, args, shell, !!opts.startsService) : undefined;
+        const child = spawn(launch?.program ?? program, launch?.args ?? args, {
             cwd,
-            shell,
+            shell: launch ? false : shell,
             detached: !windows,
             windowsHide: true,
             env: opts.env,
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: ['pipe', 'pipe', 'pipe'],
         });
+        let failure;
+        let escalation;
+        child.stdin.on('error', (error) => cancel(error));
+        if (child.pid) {
+            try {
+                register?.(child.pid);
+                child.stdin.end(launch?.permit);
+            }
+            catch (err) {
+                cancel(new Error('Could not register workflow child', { cause: err }));
+            }
+        }
         const stdout = [], stderr = [];
         child.stdout.on('data', (chunk) => stdout.push(chunk));
         child.stderr.on('data', (chunk) => stderr.push(chunk));
-        let failure;
-        let escalation;
         function killGroup(signal) {
             try {
                 process.kill(-child.pid, signal);

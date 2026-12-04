@@ -21,6 +21,8 @@ import { inlineSchema, validateSchema, type JsonSchema } from '../engine/schema-
 import { RUBRICS } from '../engine/report-gen.js';
 import type { SessionState, FrontbuildSessionInput, Panel, PanelInput, FixtureLanes } from './types.js';
 
+import { workflowState, nextAction, recoverCapture } from './state.js';
+
 const PANEL_ALIAS: Record<PanelInput, Panel[]> = {
   P1: ['P1'],
   P2: ['P2'],
@@ -84,13 +86,7 @@ export function checkpointArchivedRound(state: SessionState, round: number) {
 }
 export function workRound(state: SessionState, explicit?: number) {
   if (explicit !== undefined) return positive(explicit, 'round_index');
-  const checkpoint = childPath(roundDir(state), 'round_state.json');
-  if (
-    fs.existsSync(checkpoint) &&
-    readJson<{ next_action?: string }>(checkpoint).next_action === 'fix_and_continue'
-  )
-    return state.round_index + 1;
-  return state.round_index;
+  return workflowState(state).target;
 }
 function readStoredSession(input: { project_root: string; change_id?: string }): SessionState {
   const home = projectHome(input.project_root);
@@ -142,38 +138,28 @@ export function session(input: FrontbuildSessionInput) {
   if (input.action === 'status' || (input.action === 'start' && input.mode === 'resume')) {
     const resume = input.action === 'start';
     const state = resume ? readStoredSession(input) : sessionState(input);
-    if (state.archived_round === undefined) {
-      const { archived } = inspectBaseline(home, state.change_id);
-      if (archived) {
-        state.locale ??= (resume ? input.locale : undefined) ?? 'en';
-        const saved = checkpointArchivedRound(state, archived.receipt.final_round);
-        return { session: state, next_action: 'stop', ...(saved ? {} : { cleanup_pending: ['session_save_pending'] }) };
-      }
-    }
-    if (resume && state.locale === undefined) {
-      state.locale = input.locale ?? 'en';
-      saveSession(state);
-    }
-    if (state.archived_round !== undefined) return { session: state, next_action: 'stop' };
-    const checkpoint = childPath(roundDir(state), 'round_state.json');
-    const round = fs.existsSync(checkpoint)
-      ? readJson<{
-          step: string;
-          run_id: string;
-          next_action?: string;
-          pending_tasks?: { output_language?: string }[];
-        }>(checkpoint)
-      : null;
+    const max = resume && input.max_rounds !== undefined ? positive(input.max_rounds, 'max_rounds') : state.max_rounds;
+    if (resume && state.archived_round === undefined) recoverCapture(state);
+    const { phase, file: checkpoint, round, archivedRound, archiveReady } = workflowState(state);
+    const needsSave = resume && (state.locale === undefined || max !== state.max_rounds);
+    state.locale ??= (resume ? input.locale : undefined) ?? 'en';
+    state.max_rounds = max;
+    let saved = true;
+    if (archivedRound !== undefined && state.archived_round !== archivedRound)
+      saved = checkpointArchivedRound(state, archivedRound);
+    else if (needsSave) saveSession(state);
     if (resume && round?.pending_tasks?.some((task) => task.output_language === undefined)) {
       for (const task of round.pending_tasks) task.output_language ??= state.locale;
       writeJsonAtomic(checkpoint, round);
     }
-    const needsAnchor = state.panels.includes('P1') && !fs.existsSync(anchorPath(root));
+    if (resume) writeJsonAtomic(childPath(home, 'active.json'), { change_id: state.change_id });
     return {
       session: state,
       run_id: round?.run_id,
+      ...(round?.step === 'trace' ? { evidence_key: round.trace_key ?? round.run_id } : {}),
       tasks: resume ? round?.pending_tasks : undefined,
-      next_action: round?.next_action ?? round?.step ?? (needsAnchor ? 'anchor' : 'capture'),
+      phase, next_action: nextAction(phase, archiveReady),
+      ...(saved ? {} : { cleanup_pending: ['session_save_pending'] }),
     };
   }
   if (input.action !== 'start') {
@@ -218,6 +204,7 @@ export function session(input: FrontbuildSessionInput) {
   createChange(root, id, template('proposal'), template('spec_delta'), template('tasks'));
   const state: SessionState = {
     parent_generation: parentGeneration,
+    ...(['anchor', 'new'].includes(mode) ? { anchor_pending: true } : {}),
     locale,
     project_root: root,
     change_id: id,
@@ -231,11 +218,10 @@ export function session(input: FrontbuildSessionInput) {
   };
   saveSession(state);
   writeJsonAtomic(childPath(home, 'active.json'), { change_id: id });
-  const needsAnchor =
-    mode === 'new' || mode === 'anchor' || (panels.includes('P1') && !fs.existsSync(anchorPath(root)));
+  const { phase } = workflowState(state);
   return {
     session: state,
     tier,
-    next_action: needsAnchor ? 'anchor' : 'capture',
+    phase, next_action: nextAction(phase),
   };
 }

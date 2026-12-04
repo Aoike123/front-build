@@ -6,44 +6,71 @@ export interface Frame {
 }
 const maxBytes = 32 * 1024 * 1024;
 export class FrameReader {
-  private buffer: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private size = 0;
+  private headers?: string[];
+  private headerBytes = 0;
+  private remaining?: number;
+
+  private append(part: Buffer) {
+    if (part.length) this.chunks.push(part);
+    this.size += part.length;
+  }
+  private take() {
+    const value = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.size);
+    this.chunks = [];
+    this.size = 0;
+    return value.toString('utf8');
+  }
   push(chunk: Buffer): Frame[] {
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
     const frames: Frame[] = [];
-    while (this.buffer.length) {
-      const nl = this.buffer.indexOf(10);
-      if (nl < 0) {
-        if (this.buffer.length > maxBytes) throw new Error('Message too large');
-        break;
-      }
-      const first = this.buffer.subarray(0, nl).toString('utf8').trim();
-      if (/^Content-Length\s*:/i.test(first)) {
-        const end = this.buffer.indexOf('\r\n\r\n'),
-          short = this.buffer.indexOf('\n\n');
-        const start = end >= 0 && (short < 0 || end < short) ? end + 4 : short >= 0 ? short + 2 : 0;
-        if (!start) {
-          if (this.buffer.length > 8192) throw new Error('Invalid frame header');
-          break;
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.remaining !== undefined) {
+        const count = Math.min(this.remaining, chunk.length - offset);
+        this.append(chunk.subarray(offset, offset + count));
+        this.remaining -= count;
+        offset += count;
+        if (!this.remaining) {
+          frames.push({ framing: 'length', body: this.take() });
+          this.remaining = undefined;
         }
-        const header = this.buffer.subarray(0, start).toString('ascii');
-        const lengths = header.split(/\r?\n/).filter((l) => /^Content-Length\s*:/i.test(l));
-        const digits = /^Content-Length\s*:\s*(\d+)\s*$/i.exec(lengths[0])?.[1];
-        const size = Number(digits);
-        if (start > 8192 || lengths.length !== 1 || !Number.isSafeInteger(size) || size > maxBytes)
-          throw new Error('Invalid Content-Length');
-        if (this.buffer.length < start + size) break;
-        frames.push({ framing: 'length', body: this.buffer.toString('utf8', start, start + size) });
-        this.buffer = this.buffer.subarray(start + size);
-      } else {
-        if (nl > maxBytes) throw new Error('Message too large');
-        this.buffer = this.buffer.subarray(nl + 1);
-        if (first) frames.push({ framing: 'line', body: first });
+        continue;
       }
+      const nl = chunk.indexOf(10, offset);
+      const end = nl < 0 ? chunk.length : nl;
+      this.append(chunk.subarray(offset, end));
+      if (this.size > maxBytes) throw new Error('Message too large');
+      if (this.headers && this.headerBytes + this.size > 8192) throw new Error('Invalid frame header');
+      if (nl < 0) break;
+      offset = nl + 1;
+      const bytes = this.size + 1;
+      const line = this.take().trim();
+      if (!this.headers && !/^Content-Length\s*:/i.test(line)) {
+        if (line) frames.push({ framing: 'line', body: line });
+        continue;
+      }
+      this.headers ??= [];
+      this.headerBytes += bytes;
+      if (this.headerBytes > 8192) throw new Error('Invalid frame header');
+      if (line) {
+        this.headers.push(line);
+        continue;
+      }
+      const lengths = this.headers.filter((header) => /^Content-Length\s*:/i.test(header));
+      const digits = /^Content-Length\s*:\s*(\d+)$/i.exec(lengths[0])?.[1];
+      const size = Number(digits);
+      if (lengths.length !== 1 || !Number.isSafeInteger(size) || size > maxBytes)
+        throw new Error('Invalid Content-Length');
+      this.headers = undefined;
+      this.headerBytes = 0;
+      if (size) this.remaining = size;
+      else frames.push({ framing: 'length', body: '' });
     }
     return frames;
   }
   end() {
-    if (this.buffer.length) throw new Error('Truncated JSON-RPC message');
+    if (this.size || this.headers || this.remaining !== undefined) throw new Error('Truncated JSON-RPC message');
   }
 }
 export function encodeFrame(value: unknown, framing: Framing) {

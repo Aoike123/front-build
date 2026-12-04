@@ -3,8 +3,9 @@ import path from 'node:path';
 import { assertUnlinked, childPath, readJson, runCommand, sha256Hex, writeJsonAtomic, } from '../engine/fs-utils.js';
 import { sharedFile } from '../engine/scoring.js';
 import { captureWorkspaceSnapshot, verifyDirtyProtection } from '../engine/spec-baseline.js';
+import { workflowState, assertAllowed } from './state.js';
 import { revision } from './capture.js';
-import { roundDir, sessionState, validateReview, workRound } from './session.js';
+import { roundDir, sessionState, validateReview } from './session.js';
 const key = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
 function owned(root, name) {
     const parts = name.replaceAll('\\', '/').split('/');
@@ -22,21 +23,43 @@ function digests(root, files) {
         return [f, fs.existsSync(p) ? sha256Hex(fs.readFileSync(p)) : null];
     }));
 }
+function currentFiles(root, boundary) {
+    return {
+        snapshot: captureWorkspaceSnapshot(root),
+        digests: digests(root, Object.keys(boundary.beforeHashes)),
+    };
+}
+function binding(b, current, results) {
+    return sha256Hex(JSON.stringify([b, current, results]));
+}
+export function verifiedFix(root, dir) {
+    const boundary = readJson(childPath(dir, 'ownership.json'));
+    const checkpoint = readJson(childPath(dir, 'fix_checkpoint.json'));
+    return revision(root) === boundary.head &&
+        binding(boundary, currentFiles(root, boundary), checkpoint.results) === checkpoint.binding;
+}
 export async function fixGate(input, signal) {
     const session = sessionState(input), root = session.project_root, profile = session.profile;
-    const dir = roundDir(session, workRound(session, input.round_index));
+    const { phase, target } = workflowState(session);
+    assertAllowed(phase, 'fix_gate', input.action);
+    const index = input.round_index ?? target;
+    if (index !== target || index > session.max_rounds)
+        throw new Error('Invalid fix round');
+    const dir = roundDir(session, index);
     const file = childPath(dir, 'ownership.json'), checkpoint = childPath(dir, 'fix_checkpoint.json');
     const base = profile.dirty_baseline_snapshot;
     function protect(boundary) {
         if (revision(root) !== boundary.head)
             throw new Error('Workspace HEAD changed during fix wave');
-        const snapshot = captureWorkspaceSnapshot(root), files = Object.keys(boundary.beforeHashes), ownedSet = new Set(files);
+        const current = currentFiles(root, boundary);
+        const { snapshot } = current;
+        const files = Object.keys(boundary.beforeHashes), ownedSet = new Set(files);
         const name = (s) => key(String(JSON.parse(s)[0]));
         const protectedResult = verifyDirtyProtection(root, base, undefined, snapshot);
         const unowned = verifyDirtyProtection(root, boundary.before.filter((v) => !ownedSet.has(name(v))), files, snapshot);
         if (!protectedResult.ok || !unowned.ok)
             throw new Error('Dirty protection failed: ' + JSON.stringify({ protectedResult, unowned }));
-        return { snapshot, digests: digests(root, files) };
+        return current;
     }
     if (input.action === 'prepare') {
         const workers = [...(input.wave_a ? [input.wave_a] : []), ...(input.wave_b ?? [])], ids = new Set(), files = new Set();
@@ -83,9 +106,6 @@ export async function fixGate(input, signal) {
         };
     }
     const boundary = readJson(file), results = input.results;
-    function binding(b, current, r) {
-        return sha256Hex(JSON.stringify([b, current, r]));
-    }
     function verify() {
         const current = protect(boundary);
         const entries = (s) => new Map(s.map((e) => [key(String(JSON.parse(e)[0])), e]));
@@ -123,6 +143,8 @@ export async function fixGate(input, signal) {
     finally {
         bound = verify();
     }
+    if (bound !== beforeGate)
+        throw new Error('Fast gate changed declared file content');
     writeJsonAtomic(checkpoint, { binding: bound, results });
     return { cached: false, results, next_action: 'capture' };
 }

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { childPath, createRunId } from '../engine/fs-utils.js';
+import { childPath, createRunId, writeJsonAtomic, readJson, processExists, childGroupExists, workflowChildren } from '../engine/fs-utils.js';
 import { validateSchema, type JsonSchema } from '../engine/schema-validator.js';
 import { session, panelSchema, projectHome } from '../workflows/session.js';
 import { anchor } from '../workflows/anchor.js';
@@ -100,6 +100,7 @@ const definitions = {
           payload_path: str,
           key: str,
           wait: bool,
+          answer: obj({ optionId: str, rerollRegister: str }, ['optionId']),
           reroll_register: choice('plain', 'safer', 'bolder'),
         }),
         anyOf: [{ required: ['key'] }, { required: ['mocks_dir', 'payload_path'] }],
@@ -139,12 +140,11 @@ const definitions = {
         p4: panelSchema('p4_motion'),
         p5: panelSchema('p5_usability'),
       }),
-      step('trace', { p2_traced: list(panelSchema('p2_trace_phase2')) }, ['p2_traced']),
-      step(
+      step('trace', { evidence_key: str, p2_traced: list(panelSchema('p2_trace_phase2')) }, ['p2_traced', 'evidence_key']),
+      { ...step(
         'finalize',
         { p1_slices: list(panelSchema('p1_visual_slice')), calibration: panelSchema('p1_calibration') },
-        ['p1_slices'],
-      ),
+      ), anyOf: [{ required: ['p1_slices'] }, { required: ['calibration'] }] },
     ],
   },
   frontbuild_fix_gate: {
@@ -238,7 +238,8 @@ const handlers = {
   frontbuild_finish: finish,
 };
 export class InvalidToolInput extends Error {}
-export async function callTool(name: string, args: unknown, signal?: AbortSignal) {
+export async function callTool(name: string, args: unknown, signal?: AbortSignal,
+  onPickerReady?: (picker: { key: string; url: string }) => Promise<void>) {
   if (!Object.hasOwn(definitions, name)) throw new InvalidToolInput('Unknown tool: ' + name);
   const key = name as keyof McpToolInputs,
     variants: JsonSchema[] = definitions[key].variants;
@@ -256,33 +257,52 @@ export async function callTool(name: string, args: unknown, signal?: AbortSignal
   signal?.throwIfAborted();
   const invoke = () => (handlers[key] as (v: typeof input, s?: AbortSignal) => unknown)(input, signal);
   if ('action' in input && ['status', 'design_search'].includes(input.action)) return invoke();
-  // Cross-process exclusion while a capture, fix gate or archive owns project state.
-  const home = projectHome(input.project_root);
+  const lock = <T>(operation: () => Promise<T>) => withProjectLock(input.project_root, operation);
+  if (key === 'frontbuild_anchor' && 'action' in input && input.action === 'visual_picker')
+    return anchor(input, signal, lock, onPickerReady);
+  return lock(async () => invoke());
+}
+
+interface WorkflowClaim {
+  pid: number; createdAt: number; nonce: string; child_pgids: number[];
+}
+async function withProjectLock<T>(root: string, invoke: () => Promise<T>) {
+  const home = projectHome(root);
   fs.mkdirSync(home, { recursive: true });
-  // Publish a unique process claim before looking for contenders. Two racing
-  // callers can both back off, but cannot both enter. A crashed owner leaves
-  // only a unique, reclaimable ticket, never an ambiguous empty shared lock.
-  const ticket = childPath(home, '.workflow-' + process.pid + '-' + createRunId());
-  fs.writeFileSync(ticket, '', { flag: 'wx' });
+  const claim: WorkflowClaim = { pid: process.pid, createdAt: Date.now(), nonce: createRunId(), child_pgids: [] };
+  const ticket = childPath(home, '.workflow-' + claim.pid + '-' + claim.nonce);
+  writeJsonAtomic(ticket, claim);
   try {
     for (const entry of fs.readdirSync(home)) {
-      const match = /^\.workflow-(\d+)-[0-9a-f-]{36}$/.exec(entry);
+      const match = /^\.workflow-(\d+)-([0-9a-f-]{36})$/.exec(entry);
       if (!match) continue;
       const other = childPath(home, entry);
       if (other === ticket) continue;
-      try {
-        process.kill(Number(match[1]), 0);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ESRCH') {
+      if (!processExists(Number(match[1]))) {
+        let owner: WorkflowClaim;
+        try {
+          owner = readJson<WorkflowClaim>(other);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw new Error('Unverifiable workflow ticket', { cause: error });
+        }
+        if (owner.pid === Number(match[1]) && owner.nonce === match[2] && Array.isArray(owner.child_pgids) &&
+            owner.child_pgids.every((pid) => Number.isSafeInteger(pid) && pid > 0 && !childGroupExists(pid))) {
           fs.rmSync(other, { force: true });
           continue;
         }
-        if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
       }
       throw new Error('Another project workflow is in progress');
     }
-    return await invoke();
+    return await workflowChildren.run((pid) => {
+      claim.child_pgids = [...claim.child_pgids.filter(childGroupExists), pid];
+      writeJsonAtomic(ticket, claim);
+    }, invoke);
   } finally {
-    fs.unlinkSync(ticket);
+    function release() {
+      if (claim.child_pgids.some(childGroupExists)) setTimeout(release, 250).unref();
+      else fs.rmSync(ticket, { force: true });
+    }
+    release();
   }
 }

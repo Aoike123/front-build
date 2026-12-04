@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   childPath,
+  createRunId,
   readJson,
   sha256Hex,
   skillRoot,
@@ -99,12 +100,15 @@ export function judge(input: FrontbuildJudgeInput) {
         : v,
     ),
   );
+  if (input.step === 'trace' && (!input.evidence_key || input.evidence_key !== (state.trace_key ?? state.run_id)))
+    throw new Error('Stale trace evidence_key');
   if (state.step !== input.step && state.receipt?.step === input.step && state.receipt.digest === digest) {
     if (state.step === 'done') cleanNeutral(state);
     const response = state.receipt.response;
     if (!Array.isArray(response.tasks)) return response;
     return {
       ...response,
+      ...(state.step === 'trace' ? { evidence_key: state.trace_key ?? state.run_id } : {}),
       tasks: response.tasks.map((task: unknown) => {
         if (!task || typeof task !== 'object' || Array.isArray(task) || 'output_language' in task) return task;
         return { ...task, output_language: session.locale ?? 'en' };
@@ -334,7 +338,8 @@ export function judge(input: FrontbuildJudgeInput) {
       state.traced = [];
       return finalizeRound([], { adjustments: [], cross_shell_findings: [], parity_summary: '' });
     }
-    state.trace_key = phases.length ? traceKey(root) : undefined;
+    state.trace_workspace_key = traceKey(root);
+    state.trace_key = sha256Hex(JSON.stringify([state.trace_workspace_key, createRunId()]));
     state.step = 'trace';
     state.pending_tasks = phases.map((p) =>
       packet('p2_trace', 'P2', 'p2_trace_phase2', session.locale, {
@@ -344,16 +349,31 @@ export function judge(input: FrontbuildJudgeInput) {
         evidence_key: state.trace_key,
       }),
     );
-    return checkpoint({ ...scope, next_action: 'trace', tasks: state.pending_tasks });
+    return checkpoint({ ...scope, next_action: 'trace', evidence_key: state.trace_key, tasks: state.pending_tasks });
   }
   if (input.step === 'trace') {
-    if (state.trace_key && traceKey(root) !== state.trace_key) {
+    if (state.trace_key && traceKey(root) !== (state.trace_workspace_key ?? state.trace_key)) {
       state.step = 'beat1';
       delete state.trace_key;
+      delete state.trace_workspace_key;
+      delete state.phase1;
+      delete state.probes;
       delete state.receipt;
-      delete state.pending_tasks;
+      const tasks = state.capture_tasks ?? [];
+      if (!state.capture_tasks) {
+        if (state.panels.includes('P2')) for (const slice of state.slices)
+          tasks.push(packet('p2_blind', 'P2', 'p2_blind_phase1', session.locale, {
+            slice_id: slice.slice_id, screens: blindScreens(state, slice, true),
+          }));
+        for (const p of probeKeys.filter((p) => state.panels.includes(p) && !state.cached_probes.includes(p)))
+          tasks.push(packet(p.toLowerCase(), p, probeSchemas[p], session.locale, {
+            evidence: readJson(state.manifest[reports[p]]!), screens: state.manifest.screens,
+            images: p === 'P4' ? state.manifest.filmstrips : p === 'P5' ? state.manifest.flow_shots : [],
+          }));
+      }
+      state.pending_tasks = tasks;
       writeJsonAtomic(file, state);
-      throw new Error('Trace evidence changed. Resubmit Beat 1 to bind new trace tasks.');
+      return { ...scope, tasks, next_action: 'beat1' };
     }
     const phases = state.phase1!,
       traced = input.p2_traced;
@@ -416,7 +436,9 @@ export function judge(input: FrontbuildJudgeInput) {
     state.pending_tasks = tasks;
     return checkpoint({ ...scope, next_action: 'finalize', tasks });
   }
-  const visual = structuredClone(input.p1_slices);
+  if (state.calibration_slices && input.p1_slices && !isDeepStrictEqual(state.calibration_slices, input.p1_slices))
+    throw new Error('Calibration slices differ from the submitted review');
+  const visual = structuredClone(state.calibration_slices ?? input.p1_slices ?? []);
   same(
     visual.map((b) => b.slice_id),
     sliceIds('P1'),
@@ -426,12 +448,11 @@ export function judge(input: FrontbuildJudgeInput) {
     validateReview('p1_visual_slice', batch, 'P1');
     coverage(state, batch);
   }
-  if (input.calibrate && visual.length > 1 && !input.calibration)
-    return {
-      ...scope,
-      next_action: 'finalize',
-      tasks: [packet('p1_calibration', 'P1', 'p1_calibration', session.locale, { slices: visual })],
-    };
+  if ((input.calibrate || state.calibration_slices) && visual.length > 1 && !input.calibration) {
+    state.calibration_slices = visual;
+    state.pending_tasks = [packet('p1_calibration', 'P1', 'p1_calibration', session.locale, { slices: visual })];
+    return checkpoint({ ...scope, next_action: 'finalize', tasks: state.pending_tasks });
+  }
   const calibration: P1Calibration = structuredClone(
     input.calibration ?? { adjustments: [], cross_shell_findings: [], parity_summary: '' },
   );

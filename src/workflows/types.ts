@@ -313,6 +313,7 @@ export interface ArchiveResult {
 export interface SessionState {
   locale?: string;
   archived_round?: number;
+  anchor_pending?: boolean;
   parent_generation?: number;
   project_root: string;
   change_id: string;
@@ -326,6 +327,10 @@ export interface SessionState {
 }
 export interface RoundState {
   evidence_digest?: string;
+  request_digest?: string;
+  capture_tasks?: ReturnType<typeof import('./session.js').packet>[];
+  calibration_slices?: P1VisualSlice[];
+  trace_workspace_key?: string;
   generated_paths?: string[];
   run_id: string;
   round_index: number;
@@ -380,7 +385,7 @@ export type FrontbuildAnchorInput = ProjectInput &
         max_results?: number;
       }
     | { action: 'concept_seed'; mode: 'operate' | 'persuade' | 'read' | 'experience'; scope?: string }
-    | ({ action: 'visual_picker'; wait?: boolean; reroll_register?: 'plain' | 'safer' | 'bolder' } & (
+    | ({ action: 'visual_picker'; wait?: boolean; answer?: { optionId: string; rerollRegister?: string }; reroll_register?: 'plain' | 'safer' | 'bolder' } & (
         | { key: string; mocks_dir?: string; payload_path?: string }
         | { key?: string; mocks_dir: string; payload_path: string }
       ))
@@ -408,7 +413,8 @@ export type FrontbuildJudgeInput = ProjectInput & {
   calibrate?: boolean;
 } & (
     | { step: 'beat1'; p2?: P2BlindPhase1[]; p3?: P3Lifecycle; p4?: P4Motion; p5?: P5Usability }
-    | { step: 'trace'; p2_traced: P2TracePhase2[] }
+    | { step: 'trace'; evidence_key: string; p2_traced: P2TracePhase2[] }
+    | { step: 'finalize'; calibration: P1Calibration; p1_slices?: P1VisualSlice[] }
     | { step: 'finalize'; p1_slices: P1VisualSlice[]; calibration?: P1Calibration }
   );
 export interface FixWorker {

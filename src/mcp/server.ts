@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { FrameReader, encodeFrame, type Frame } from './protocol.js';
 import { tools, callTool, InvalidToolInput } from './tools.js';
 const reader = new FrameReader(),
@@ -5,11 +6,19 @@ const reader = new FrameReader(),
 const active = new Set<Promise<unknown>>();
 let closing = false;
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+let output = Promise.resolve();
+function write(frame: Frame, message: object) {
+  output = output.then(async () => {
+    if (!process.stdout.write(encodeFrame({ jsonrpc: '2.0', ...message }, frame.framing)))
+      await once(process.stdout, 'drain');
+  });
+  return output;
+}
 async function handle(frame: Frame) {
   const send = (id: unknown, result: unknown) =>
-    process.stdout.write(encodeFrame({ jsonrpc: '2.0', id, result }, frame.framing));
+    write(frame, { id, result });
   const error = (id: unknown, code: number, message: string) =>
-    process.stdout.write(encodeFrame({ jsonrpc: '2.0', id, error: { code, message } }, frame.framing));
+    write(frame, { id, error: { code, message } });
   let req;
   try {
     req = JSON.parse(frame.body);
@@ -44,7 +53,12 @@ async function handle(frame: Frame) {
       const ctl = new AbortController();
       pending.set(id, ctl);
       try {
-        const value = await callTool(params.name, params.arguments ?? {}, ctl.signal);
+        const token = params._meta?.progressToken;
+        const onReady = token === undefined ? undefined : (picker: { key: string; url: string }) =>
+          write(frame, { method: 'notifications/progress', params: {
+            progressToken: token, progress: 0, message: JSON.stringify(picker),
+          } });
+        const value = await callTool(params.name, params.arguments ?? {}, ctl.signal, onReady);
         const isError = !!value && typeof value === 'object' && 'error' in value;
         return send(id, { content: [{ type: 'text', text: JSON.stringify(value) }], isError });
       } catch (e) {
@@ -74,7 +88,7 @@ process.on('SIGTERM', terminate);
 process.on('SIGINT', terminate);
 try {
   for await (const chunk of process.stdin) {
-    for (const frame of reader.push(Buffer.from(chunk))) {
+    for (const frame of reader.push(chunk)) {
       const task = handle(frame).catch((e) => process.stderr.write(String(e) + '\n'));
       active.add(task);
       void task.finally(() => active.delete(task));
