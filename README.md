@@ -6,7 +6,7 @@
 
 **Build commercial-grade frontend UI with AI — speak naturally while the plugin aligns visual direction, runs isolated real-browser blind audits, and polishes iteratively**
 
-Supports **Antigravity · Claude Code · Codex** ｜ **Pure TypeScript / Node.js · Zero Python · Zero Runtime Dependencies** ｜ **Windows · macOS · Linux**
+Supports **Antigravity · Claude Code · Codex** ｜ **TypeScript / Node.js · No Python required** ｜ **Windows · macOS · Linux**
 
 **English** · [简体中文](./README.zh-CN.md)
 
@@ -29,7 +29,7 @@ Asking an AI to "make this UI look better" hits four predictable bottlenecks:
 
 ## Quick Install (30 Seconds)
 
-> Pre-built `dist/` bundles and the zero-dependency launcher `bin/run-node.cjs` are committed directly in the repository — ready out of the box with Node.js >= 20.
+> The repository includes the compiled `dist/` bundles and launcher `bin/run-node.cjs`. With Node.js >= 20, the MCP server starts without an `npm install` in the plugin directory.
 
 ### Option 1: Direct Install in Antigravity (Recommended)
 ```bash
@@ -50,6 +50,15 @@ Download the archive for your OS from [Releases](https://github.com/Aoike123/fro
 The repository ships `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and `.mcp.json`. Point your plugin config to this directory to load `./skills/frontbuild/SKILL.md` and the dual-layer TypeScript MCP server natively.
 
 ---
+
+## Support boundaries
+
+| Area | Requirement or behavior |
+| --- | --- |
+| Runtime | Node.js >= 20. The zero-runtime-dependency guarantee applies only to the MCP server. |
+| Tier 0 detection | An existing supported native runner takes precedence (Tier 1). Otherwise, Tier 0 applies if there is no `package.json`, or if there are at most 3 detected routes and at most 3 HTML entries with no SPA router. |
+| Tier 2 fixtures | The target project must have Playwright and its Chromium browser installed. |
+| Archive | When the workflow does not select automatic archive, the user must explicitly choose to archive before the baseline is updated. |
 
 ## How to Use — Just Speak Naturally
 
@@ -75,7 +84,7 @@ Share your goal in plain language:
 3. **Real-browser capture + blind audit + targeted polish**
    Captures real multi-screen renders and tests interactions/motion on demand; every round delivers a structured report with real screenshots, quantitative scores, and concrete source fixes while re-capturing only affected screens.
 4. **Clean wrap-up**
-   Consolidates the final design baseline and cleans up intermediate round artifacts once gates pass. Local commits happen only when you explicitly ask for them.
+   Archiving consolidates the final design baseline and cleans up intermediate round artifacts. Local commits happen only when you explicitly ask for them.
 
 ---
 

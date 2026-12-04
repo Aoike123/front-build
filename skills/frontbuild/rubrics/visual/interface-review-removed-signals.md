@@ -30,7 +30,7 @@ These clear the signal. Drop a removal one of them explains before routing anyth
 
 ## Searching the removed side
 
-Restrict the search to deleted lines so additions do not mask a removal. Pass the exclusion pathspecs from [Excluded paths](scope-resolution.md#excluded-paths) after `--`:
+Restrict the search to deleted lines so additions do not mask a removal. Pass the exclusion pathspecs from [Excluded paths](interface-review-scope-resolution.md#excluded-paths) after `--`:
 
 ```bash
 git diff -U0 "$BASE" <head-ref> -- . <exclusions> \

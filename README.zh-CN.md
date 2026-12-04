@@ -6,7 +6,7 @@
 
 **让 AI 做出商业级前端界面——直接说人话，由插件自动完成风格定调、真实截图盲审与逐轮精修**
 
-支持 **Antigravity · Claude Code · Codex** ｜ **纯 TypeScript / Node.js · 零 Python · 零运行时依赖** ｜ **Windows · macOS · Linux**
+支持 **Antigravity · Claude Code · Codex** ｜ **TypeScript / Node.js · 无需 Python** ｜ **Windows · macOS · Linux**
 
 [English](./README.md) · **简体中文**
 
@@ -29,7 +29,7 @@
 
 ## 快速安装（30 秒装好）
 
-> 仓库已提交编译好的 `dist/` 与零依赖运行引导器 `bin/run-node.cjs`，安装后**无需 `npm install`、无需 Python**，开箱即用（仅需本机具备 Node.js）。
+> 仓库包含编译好的 `dist/` 和启动器 `bin/run-node.cjs`。安装 Node.js >= 20 后即可启动 MCP 服务，无需在插件目录执行 `npm install`。
 
 ### 方式 1：Antigravity 插件直装（推荐）
 ```bash
@@ -50,6 +50,15 @@ agy plugin install https://github.com/Aoike123/front-build
 仓库已内置 `.claude-plugin/plugin.json`、`.codex-plugin/plugin.json` 与 `.mcp.json`，将插件指向本仓库目录即可原生加载 `./skills/frontbuild/SKILL.md` 与 TS 双层 MCP 服务。
 
 ---
+
+## 支持边界
+
+| 项目 | 要求或行为 |
+| --- | --- |
+| 运行环境 | 需要 Node.js >= 20。零运行时依赖的保证仅适用于 MCP 服务。 |
+| Tier 0 判定 | 优先识别受支持的原生运行器（Tier 1）。其余项目满足以下任一条件即为 Tier 0：没有 `package.json`，或检测到的路由和 HTML 入口各自最多 3 个且没有 SPA 路由器。 |
+| Tier 2 夹具 | 目标项目需要安装 Playwright 及其 Chromium 浏览器。 |
+| 归档 | 如果工作流未选择自动归档，须由用户明确选择归档后才会更新基线。 |
 
 ## 怎么用？直接说人话
 
@@ -75,7 +84,7 @@ agy plugin install https://github.com/Aoike123/front-build
 3. **真机截屏 + 盲审出报 + 逐轮精修**
    自动打开真实页面抓取多屏截图并按需实测交互与动效；每轮都会给你一份包含实机图、量化评分和具体修改清单的图文报告，并自动只重拍受改动影响的页面。
 4. **干净收官**
-   达标收尾时自动沉淀最终视觉基线、清理中间过程产生的临时截图与轮次文件；本地提交仅在你明确确认后执行。
+   归档时合并最终设计基线并清理中间轮次产物。仅在你明确要求时才执行本地提交。
 
 ---
 

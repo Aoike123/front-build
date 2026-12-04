@@ -57,7 +57,7 @@ Look up limits in the validation schema (Zod, Yup, Valibot), database migrations
 
 ### Phase 2 — Build the worst case
 
-For each field, pick values from [CATALOG.md](CATALOG.md). Load it now. It covers text, identifiers, numbers, collections, time, media, states, and environment, each with the specific values that break things and why.
+For each field, pick values from [break-ui-catalog.md](break-ui-catalog.md). Load it now. It covers text, identifiers, numbers, collections, time, media, states, and environment, each with the specific values that break things and why.
 
 Assemble a single worst-case fixture next to the existing demo data, shaped exactly like it (same type, same file conventions). The first few rows of a list matter most because that's what's on screen, so spread the different failures across them instead of stacking every one into row 1.
 

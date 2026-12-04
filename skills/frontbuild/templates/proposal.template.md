@@ -6,7 +6,7 @@
 - **Selected Panels**: `{{P1, P2[, P3, P4, P5]}}`
 - **Fixture Tier & Lanes**: `{{Tier 0 / Tier 1 (native runner) / Tier 2 (dual-lane: Lane A pool + Lane B serial motion)}}`
 - **Stop Gate**: `{{avg / per_screen >= 9.50}}` + `0 P0` (zero product & fixture blockers)
-- **Round Cadence**: Max `{{N | 1 | inf (2-round plateau fuse)}}` | Pause per round: `{{yes / no}}` | First step: `{{fix-first / audit-first}}`
+- **Round Cadence**: Max `{{positive integer, e.g. 3}}` rounds | Pause per round: `{{yes / no}}` | First step: `{{fix-first / audit-first}}`
 - **Handoff**: Single Final Gate -> archive delta to `baseline/spec.md` -> purge intermediate rounds -> scoped local commits only (NEVER `git push`)
 
 ## Why & Scope

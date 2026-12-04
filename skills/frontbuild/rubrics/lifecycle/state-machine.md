@@ -53,7 +53,7 @@ Loading and pending states hold still. Keep them pending until the switcher move
 
 ## 5. Add the switcher
 
-A grouped list beside the component flips the `__state` search param, so every state is a link. Where there is no room beside the component, it moves above it as a select with the same groups. The double underscore keeps it clear of any param the app's layout reads. [switcher.md](switcher.md) holds the spec.
+A grouped list beside the component flips the `__state` search param, so every state is a link. Where there is no room beside the component, it moves above it as a select with the same groups. The double underscore keeps it clear of any param the app's layout reads. [state-machine-switcher.md](state-machine-switcher.md) holds the spec.
 
 ## 6. Confirm every state renders, then hand over
 

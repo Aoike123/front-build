@@ -37,9 +37,12 @@ Keep existing product identity while elevating craft to commercial flagship leve
    - Extract the strongest systemic discipline from eliminated challengers into the primary direction.
 4. **Visual Direction Picker (`action: "visual_picker"`)**:
    - Render standalone HTML mocks under `<project>/.impeccable/mocks/decision/` (`assigned`, `model-pick`, 1–2 `competitive`, `canon`).
-   - Call `frontbuild_anchor(action: "visual_picker", project_root, mocks_dir, payload_path, wait: true)` to capture PNGs via `impeccable shot`, start `impeccable serve-question --start`, and collect the user's decision via `--wait --key <key>` (handles reroll/`--update` loops; falls back cleanly to returning screenshot paths + `key` for Artifact `carousel` + `ask_question`).
+   - Start the picker with `frontbuild_anchor(action: "visual_picker", project_root, mocks_dir, payload_path, wait: false)` to capture the cards and get the live URL and key.
+   - Show the returned URL to the user so they can open the cards and choose. Then call `frontbuild_anchor(action: "visual_picker", project_root, key, wait: true)` with the returned key to collect that choice.
+   - If the user requests a reroll, return to `concept_seed`, render the new options, and repeat the picker flow.
+   - If either call returns `picker: "carousel"`, show the returned screenshots as labeled cards and ask the user to choose. Wait for their answer before calling `freeze`.
 5. **Freeze Charter (`action: "freeze"`)**:
-   - Optionally prototype 1–2 key viewports, update `DESIGN.md`, and distill 30–60 lines of source-free `style_anchor.md` via `frontbuild_anchor(action: "freeze", project_root, design_md, style_anchor_md)`.
+   - Use the user's selected direction. Optionally prototype 1–2 key viewports, update `DESIGN.md`, and distill 30–60 lines of source-free `style_anchor.md` via `frontbuild_anchor(action: "freeze", project_root, design_md, style_anchor_md)`.
 
 ---
 

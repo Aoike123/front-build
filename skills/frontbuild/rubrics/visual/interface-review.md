@@ -20,7 +20,7 @@ Read the whole diff before forming an opinion of it. A skimmed diff produces fin
 
 ## 1. Resolve the change scope first
 
-The whole invocation is the target, so `/interface-review pr 482` reviews pull request 482. [Scope resolution](scope-resolution.md) holds the accepted targets and how each resolves.
+The whole invocation is the target, so `/interface-review pr 482` reviews pull request 482. [Scope resolution](interface-review-scope-resolution.md) holds the accepted targets and how each resolves.
 
 With no target supplied, resolve in this order and stop at the first match:
 
@@ -30,13 +30,13 @@ With no target supplied, resolve in this order and stop at the first match:
 
 Record the base commit of the resolved range as `$BASE` and name it in the scope block. Every command in this skill and its references uses it.
 
-Exclude lockfiles, snapshots, generated output, vendored code and binaries per [Excluded paths](scope-resolution.md#excluded-paths), and name what you excluded. If nothing survives the exclusions, treat it as no change.
+Exclude lockfiles, snapshots, generated output, vendored code and binaries per [Excluded paths](interface-review-scope-resolution.md#excluded-paths), and name what you excluded. If nothing survives the exclusions, treat it as no change.
 
 ## 2. With no change, ask rather than invent one
 
 A clean tree with nothing ahead of the merge base means there is no change to review. Never fall back to `HEAD~1..HEAD` on your own. The last commit is whatever happened to land, often a merge or someone else's work.
 
-Gather the facts in [Nothing to review](scope-resolution.md#nothing-to-review), state them, then offer these routes and wait:
+Gather the facts in [Nothing to review](interface-review-scope-resolution.md#nothing-to-review), state them, then offer these routes and wait:
 
 - **The open pull request** on the current branch, first when there is one. A branch whose commits already landed resolves to no change, while its pull request is still exactly what the user meant.
 - **The last commit**, `HEAD~1..HEAD`, named by short SHA and subject so the user sees what they would get.
@@ -51,11 +51,11 @@ A changed file is evidence, not the review subject. Its **blast radius** is the 
 
 Expand one hop by default, to the direct importers and callers. Expand a second hop only for design tokens, theme values and shared primitives, where one line reaches the whole product.
 
-Review at most five consumers in total across both hops, ordered by [the rule in Scope resolution](scope-resolution.md#expanding-to-consumers). State how many you did not expand, since an unstated cutoff reads as completeness.
+Review at most five consumers in total across both hops, ordered by [the rule in Scope resolution](interface-review-scope-resolution.md#expanding-to-consumers). State how many you did not expand, since an unstated cutoff reads as completeness.
 
 ## 4. Read the removed lines
 
-Regressions are invisible in the post-change state. Read the `-` side of every hunk against [Removed signals](removed-signals.md).
+Regressions are invisible in the post-change state. Read the `-` side of every hunk against [Removed signals](interface-review-removed-signals.md).
 
 A signal is a lead, not a finding. A removal is a regression only when nothing in the change replaces it, and the domain skill owns that judgement. Route each unmatched removal to its owner, report only what that skill confirms and status it `Regression`.
 
@@ -109,8 +109,8 @@ Rendered verification is opt-in here, in place of `better-interface`'s **Verify 
 | The scope block counts only uncommitted files while `HEAD` is ahead of the merge base | Review the branch range plus the uncommitted changes, with both counts |
 | A report on `HEAD~1..HEAD` the user never chose | State the facts and offer the routes in **With no change, ask rather than invent one** |
 | A changed shared component with no consumer under `Surfaces expanded` | Expand to its consumers and name the ones you skipped |
-| A deleted `aria-label`, `outline` or `prefers-reduced-motion` with no finding and no note | Route it to its owner through [Removed signals](removed-signals.md) |
-| A `Regression` whose removed attribute reappears elsewhere in the diff | Check the [equivalent replacements](removed-signals.md#equivalent-replacements) first |
+| A deleted `aria-label`, `outline` or `prefers-reduced-motion` with no finding and no note | Route it to its owner through [Removed signals](interface-review-removed-signals.md) |
+| A `Regression` whose removed attribute reappears elsewhere in the diff | Check the [equivalent replacements](interface-review-removed-signals.md#equivalent-replacements) first |
 | A finding on an untouched consumer of a changed token statused `Pre-existing` | The change caused it, so it is `Introduced` or `Regression` |
 | A line outside every hunk statused `Introduced` with no causing change named | Blame it against the reviewed range |
 | `gh pr checkout` or `git switch` in the command log | Fetch the ref and read files with `git show` |
