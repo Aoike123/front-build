@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { inflateSync } from 'node:zlib';
 import { sha256Hex } from './fs-utils.js';
 
@@ -20,17 +20,32 @@ function paeth(left: number, up: number, corner: number) {
   return a <= b && a <= c ? left : b <= c ? up : corner;
 }
 
-export function decodePng(filePath: string, buf = readFileSync(filePath)) {
+interface PngBudget { maxFileBytes?: number; maxPixels?: number }
+function checkFileSize(size: number, budget: PngBudget) {
+  if (!(size <= (budget.maxFileBytes ?? 50 * 1024 * 1024))) throw new Error('PNG exceeds file byte budget');
+}
+function readPng(file: string, budget: PngBudget) {
+  const fd = openSync(file, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    checkFileSize(size, budget);
+    const bytes = Buffer.allocUnsafe(size);
+    for (let offset = 0; offset < size;) {
+      const n = readSync(fd, bytes, offset, size - offset, offset);
+      if (!n) throw new Error('Truncated PNG file');
+      offset += n;
+    }
+    if (fstatSync(fd).size !== size) throw new Error('PNG changed during read');
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function* pngChunks(buf: Buffer) {
   if (!buf.subarray(0, 8).equals(signature)) throw new Error('Invalid PNG signature');
-  let width = 0,
-    height = 0,
-    colorType = -1,
-    bitDepth = 0;
-  let palette: Buffer | undefined;
-  let closed = false,
-    ended = false;
-  const chunks: Buffer[] = [];
-  for (let offset = 8; offset + 12 <= buf.length; ) {
+  for (let offset = 8; offset < buf.length; ) {
+    if (offset + 12 > buf.length) throw new Error('Truncated PNG chunk');
     const length = buf.readUInt32BE(offset);
     // latin1 preserves the high bit so a non-ASCII tag cannot pass as ASCII.
     const tag = buf.toString('latin1', offset + 4, offset + 8);
@@ -40,15 +55,39 @@ export function decodePng(filePath: string, buf = readFileSync(filePath)) {
     if (end + 4 > buf.length) throw new Error('Truncated PNG chunk');
     if (crc32(buf.subarray(offset + 4, end)) !== buf.readUInt32BE(end))
       throw new Error('Bad PNG chunk checksum');
-    const data = buf.subarray(offset + 8, end);
+    if ((offset === 8) !== (tag === 'IHDR') || (tag === 'IHDR' && length !== 13))
+      throw new Error('Invalid PNG header');
+    if (tag === 'IEND' && (length || end + 4 !== buf.length)) throw new Error('Invalid PNG end');
+    yield { tag, data: buf.subarray(offset + 8, end), bytes: buf.subarray(offset, end + 4) };
+    if (tag === 'IEND') return;
     offset = end + 4;
-    if (!width && tag !== 'IHDR') throw new Error('Missing PNG header');
+  }
+  throw new Error('Missing PNG end');
+}
+
+export function stripPngMetadata(bytes: Buffer): Buffer {
+  const keep = new Set(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND']);
+  const parts = [signature as Buffer];
+  for (const chunk of pngChunks(bytes)) if (keep.has(chunk.tag)) parts.push(chunk.bytes);
+  return Buffer.concat(parts);
+}
+
+export function decodePng(filePath: string, bytes?: Buffer, budget: PngBudget = {}) {
+  const buf = bytes ?? readPng(filePath, budget);
+  checkFileSize(buf.length, budget);
+  let width = 0, height = 0, colorType = -1, bitDepth = 0;
+  let palette: Buffer | undefined, transparency: Buffer | undefined;
+  let closed = false;
+  const chunks: Buffer[] = [];
+  for (const { tag, data } of pngChunks(buf)) {
+    const length = data.length;
     if (chunks.length && tag !== 'IDAT') closed = true;
     switch (tag) {
       case 'IHDR':
         if (width || length !== 13) throw new Error('Invalid IHDR');
         width = data.readUInt32BE(0);
         height = data.readUInt32BE(4);
+        if (!(width * height <= (budget.maxPixels ?? 40_000_000))) throw new Error('PNG exceeds pixel budget');
         bitDepth = data[8];
         colorType = data[9];
         if (
@@ -76,19 +115,23 @@ export function decodePng(filePath: string, buf = readFileSync(filePath)) {
           throw new Error('Invalid PNG palette');
         palette = data;
         break;
+      case 'tRNS':
+        if (transparency || chunks.length || !(colorType === 0 && length === 2 ||
+            colorType === 2 && length === 6 || colorType === 3 && palette && length > 0 && length <= palette.length / 3))
+          throw new Error('Invalid PNG transparency');
+        transparency = data;
+        break;
       case 'IDAT':
         if (closed || (colorType === 3 && !palette)) throw new Error('Invalid IDAT sequence');
         chunks.push(data);
         break;
       case 'IEND':
-        if (length || !chunks.length || offset !== buf.length) throw new Error('Invalid PNG end');
-        ended = true;
+        if (!chunks.length) throw new Error('Missing PNG image data');
         break;
       default:
         if (tag[0] === tag[0].toUpperCase()) throw new Error('Unknown critical PNG chunk');
     }
   }
-  if (!ended) throw new Error('Missing PNG end');
   const stride = channels[colorType],
     pitch = width * stride,
     expected = (pitch + 1) * height;
@@ -102,6 +145,7 @@ export function decodePng(filePath: string, buf = readFileSync(filePath)) {
   if (raw.length !== expected || engine.bytesWritten !== compressed.length)
     throw new Error('Incorrect PNG scanline data');
   const rgb = Buffer.allocUnsafe(width * height * 3);
+  const alpha = Buffer.alloc(width * height, 255);
   let previous: Uint8Array = new Uint8Array(pitch);
   let dst = 0;
   for (let start = 0; start < raw.length; start += pitch + 1) {
@@ -123,42 +167,54 @@ export function decodePng(filePath: string, buf = readFileSync(filePath)) {
         row[i] += delta;
       }
     for (let i = 0; i < pitch; i += stride) {
+      const pixel = dst / 3;
       if (colorType === 3) {
         const k = row[i] * 3;
         if (k >= palette!.length) throw new Error('Invalid palette index');
         rgb[dst++] = palette![k];
         rgb[dst++] = palette![k + 1];
         rgb[dst++] = palette![k + 2];
+        alpha[pixel] = transparency?.[row[i]] ?? 255;
       } else {
         const gray = colorType === 0 || colorType === 4;
         rgb[dst++] = row[i];
         rgb[dst++] = gray ? row[i] : row[i + 1];
         rgb[dst++] = gray ? row[i] : row[i + 2];
+        if (colorType === 4 || colorType === 6) alpha[pixel] = row[i + stride - 1];
+        else if (transparency && row[i] === transparency.readUInt16BE(0) &&
+          (gray || row[i + 1] === transparency.readUInt16BE(2) && row[i + 2] === transparency.readUInt16BE(4)))
+          alpha[pixel] = 0;
       }
     }
     previous = row;
   }
-  return { width, height, colorType, bitDepth, rgb };
+  return { width, height, colorType, bitDepth, rgb, alpha };
 }
 
-export function checkPngSanity(paths: Iterable<string>, blankVarianceThreshold = 2.0) {
+export function checkPngSanity(paths: Iterable<string>, blankVarianceThreshold = 2.0, budget: PngBudget = {}) {
   const missing: string[] = [],
     corrupt: string[] = [],
     blank: string[] = [];
   const hashes = new Map<string, string[]>();
   for (const p of paths) {
     try {
-      const bytes = readFileSync(p),
-        { rgb } = decodePng(p, bytes);
+      const bytes = readPng(p, budget),
+        { rgb, alpha } = decodePng(p, bytes, budget);
       const digest = sha256Hex(bytes);
       if (!hashes.has(digest)) hashes.set(digest, []);
       hashes.get(digest)!.push(p);
-      const sums = [0, 0, 0],
-        squares = [0, 0, 0],
+      const sums = [0, 0, 0, 0],
+        squares = [0, 0, 0, 0],
         count = rgb.length / 3;
-      for (let i = 0; i < rgb.length; i++) {
-        sums[i % 3] += rgb[i];
-        squares[i % 3] += rgb[i] ** 2;
+      for (let i = 0; i < count; i++) {
+        const a = alpha[i];
+        for (let c = 0; c < 3; c++) {
+          const visible = rgb[3 * i + c] * a / 255;
+          sums[c] += visible;
+          squares[c] += visible ** 2;
+        }
+        sums[3] += a;
+        squares[3] += a ** 2;
       }
       if (sums.every((sum, c) => squares[c] / count - (sum / count) ** 2 < blankVarianceThreshold))
         blank.push(p);
@@ -176,12 +232,12 @@ export function checkPngSanity(paths: Iterable<string>, blankVarianceThreshold =
   };
 }
 
-export function diffPngPair(prevPath: string, currPath: string, channelTolerance = 4) {
+export function diffPngPair(prevPath: string, currPath: string, channelTolerance = 4, budget: PngBudget = {}) {
   if (!(channelTolerance >= 0 && channelTolerance <= 255))
     throw new Error('channelTolerance must be between 0 and 255');
-  const prevBytes = readFileSync(prevPath),
-    currBytes = readFileSync(currPath);
-  const prev = decodePng(prevPath, prevBytes);
+  const prevBytes = readPng(prevPath, budget),
+    currBytes = readPng(currPath, budget);
+  const prev = decodePng(prevPath, prevBytes, budget);
   const prev_size = [prev.width, prev.height];
   if (prevBytes.equals(currBytes)) {
     return {
@@ -192,14 +248,15 @@ export function diffPngPair(prevPath: string, currPath: string, channelTolerance
       curr_size: [...prev_size],
     };
   }
-  const curr = decodePng(currPath, currBytes),
+  const curr = decodePng(currPath, currBytes, budget),
     curr_size = [curr.width, curr.height];
   const same_dimensions = prev.width === curr.width && prev.height === curr.height;
   let changed = 0,
     sum = 0;
   if (same_dimensions)
     for (let i = 0; i < curr.rgb.length; i += 3) {
-      let max = 0;
+      let max = Math.abs(prev.alpha[i / 3] - curr.alpha[i / 3]);
+      sum += max;
       for (let k = i; k < i + 3; k++) {
         const d = Math.abs(prev.rgb[k] - curr.rgb[k]);
         sum += d;
@@ -210,7 +267,7 @@ export function diffPngPair(prevPath: string, currPath: string, channelTolerance
   return {
     same_dimensions,
     changed_ratio: same_dimensions ? changed / (curr.width * curr.height) : 1,
-    mean_abs_delta: sum / curr.rgb.length,
+    mean_abs_delta: sum / (curr.rgb.length + curr.alpha.length),
     prev_size,
     curr_size,
   };

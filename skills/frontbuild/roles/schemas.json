@@ -61,6 +61,7 @@
         "d5_micro": { "type": "number", "minimum": 0, "maximum": 10 },
         "zones_inspected": {
           "type": "object",
+          "minProperties": 1,
           "additionalProperties": { "type": "string" }
         },
         "flaws": {
@@ -78,7 +79,7 @@
           }
         },
         "strengths": { "type": "array", "items": { "type": "string" } },
-        "cited_rules": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "cited_rules": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
         "cap_triggered": { "type": "boolean" }
       }
     },
@@ -184,13 +185,14 @@
         "dimension_score": { "type": "number", "minimum": 0, "maximum": 10 },
         "probe_results": {
           "type": "array",
+          "minItems": 1,
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["probe_id", "status", "score", "mapped_screens", "notes"],
             "properties": {
               "probe_id": { "type": "string" },
-              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER"] },
+              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER", "UNTESTED"] },
               "score": { "type": "number", "minimum": 0, "maximum": 10 },
               "mapped_screens": { "type": "array", "items": { "type": "string" } },
               "notes": { "type": "string" }
@@ -212,13 +214,14 @@
         "dimension_score": { "type": "number", "minimum": 0, "maximum": 10 },
         "probe_results": {
           "type": "array",
+          "minItems": 1,
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["probe_id", "status", "score", "mapped_screens", "notes"],
             "properties": {
               "probe_id": { "type": "string" },
-              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER"] },
+              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER", "UNTESTED"] },
               "score": { "type": "number", "minimum": 0, "maximum": 10 },
               "mapped_screens": { "type": "array", "items": { "type": "string" } },
               "notes": { "type": "string" }
@@ -226,7 +229,7 @@
           }
         },
         "reduced_motion_pass": { "type": "boolean" },
-        "filmstrips_inspected": { "type": "array", "items": { "type": "string" } },
+        "filmstrips_inspected": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
         "issues": {
           "type": "array",
           "items": { "$ref": "#/definitions/panel_issue" }
@@ -244,13 +247,14 @@
         "cognitive_load_flags": { "type": "integer", "minimum": 0 },
         "flow_results": {
           "type": "array",
+          "minItems": 1,
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["flow_id", "status", "score", "mapped_screens", "notes"],
             "properties": {
               "flow_id": { "type": "string" },
-              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER"] },
+              "status": { "type": "string", "enum": ["PASS", "WARN", "FAIL", "BLOCKER", "UNTESTED"] },
               "score": { "type": "number", "minimum": 0, "maximum": 10 },
               "mapped_screens": { "type": "array", "items": { "type": "string" } },
               "notes": { "type": "string" }

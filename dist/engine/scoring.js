@@ -112,7 +112,7 @@ function mean(values) {
     }
     return (sum + correction) / values.length;
 }
-function round(n, digits = 4) {
+export function round(n, digits = 4) {
     // Python rounds exact decimal ties to even. A binary float is an exact
     // half-unit at this decimal precision only if this product is an odd integer.
     const binary = Math.abs(n) * 2 ** (digits + 1);
@@ -155,8 +155,11 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
     const probePanels = Object.keys(PROBES).filter((p) => panels.includes(p));
     for (const panel of probePanels) {
         const result = probes[panel];
-        if (!result)
+        if (!result) {
+            if (manifest.screens.some((s) => s[PROBES[panel][0]]?.length))
+                continue;
             throw new Error('Missing ' + panel + ' evidence');
+        }
         const entries = 'flow_results' in result ? result.flow_results : result.probe_results;
         for (const e of entries)
             if (e.status === 'BLOCKER') {
@@ -166,12 +169,20 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
         for (const i of result.issues)
             issues.push({ ...i, panel });
     }
+    if (panels.includes('P4') && p4?.reduced_motion_pass === false &&
+        !p4.issues.some((i) => i.rule_tag.startsWith('RM'))) {
+        issues.push({
+            panel: 'P4', severity: 'P1', origin: 'product', rule_tag: 'RM-auto',
+            summary: 'Reduced-motion check failed',
+            screen_ids: manifest.screens.filter((s) => s.mapped_motion_probes?.length).map((s) => s.screen_id),
+        });
+    }
     if (panels.includes('P1'))
         for (const [sid, v] of visual)
             for (const flaw of v.flaws) {
                 if (!issues.some((i) => (i.origin === 'product' || i.origin === 'unknown') &&
                     i.screen_ids.includes(sid) &&
-                    i.summary === flaw.detail &&
+                    i.rule_tag === flaw.rule_tag && i.zone === flaw.zone &&
                     i.severity === flaw.severity)) {
                     issues.push({ ...flaw, panel: 'P1', origin: 'product', screen_ids: [sid], summary: flaw.detail });
                 }
@@ -184,15 +195,15 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
         block({ code: 'removed_screens', subject }, 'Removed screens: ' + subject);
     }
     const rows = [...screens].map(([sid, screen]) => {
-        let flowBlockers = Number(blocked.has(sid));
+        const blockedBy = blocked.has(sid) ? ['p2_blocked'] : [];
         if (screen.sanity?.state_ready === false) {
             block({ code: 'state_not_ready', subject: sid }, sid + ': state_ready is false');
-            flowBlockers++;
+            blockedBy.push('state_not_ready');
         }
         if (screen.sanity?.capture_error) {
             const detail = screen.sanity.capture_error;
             block({ code: 'capture_error', subject: sid, detail }, sid + ': capture_error: ' + detail);
-            flowBlockers++;
+            blockedBy.push('capture_error');
         }
         const scores = {};
         if (panels.includes('P1')) {
@@ -210,33 +221,56 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
         }
         for (const panel of probePanels) {
             const result = probes[panel], mapped = screen[PROBES[panel][0]] ?? [];
-            const entries = 'flow_results' in result ? result.flow_results : result.probe_results;
-            const matches = entries.filter((e) => e.mapped_screens.includes(sid) || mapped.includes('flow_id' in e ? e.flow_id : e.probe_id));
-            flowBlockers += matches.filter((e) => e.status === 'BLOCKER').length;
+            const entries = !result ? [] : 'flow_results' in result ? result.flow_results : result.probe_results;
+            const expected = new Set(mapped);
+            for (const e of entries) {
+                if (e.mapped_screens.includes(sid))
+                    expected.add('flow_id' in e ? e.flow_id : e.probe_id);
+            }
+            const matches = entries.filter((e) => e.status !== 'UNTESTED' &&
+                (e.mapped_screens.includes(sid) || mapped.includes('flow_id' in e ? e.flow_id : e.probe_id)));
+            for (const e of matches)
+                expected.delete('flow_id' in e ? e.flow_id : e.probe_id);
+            for (const id of expected) {
+                block({ code: 'missing_probe_evidence', panel, subject: id, detail: sid }, panel + ' missing evidence: ' + id + ' (' + sid + ')');
+                blockedBy.push('missing_probe_evidence');
+            }
+            for (const e of matches)
+                if (e.status === 'BLOCKER')
+                    blockedBy.push('panel_blocker');
             if (matches.length)
                 scores[panel] = mean(matches.map((e) => e.score));
-            else if (mapped.length)
-                scores[panel] = result.dimension_score;
         }
         const active = Object.keys(scores);
-        if (!active.length)
+        if (!active.length && !blockedBy.includes('missing_probe_evidence'))
             throw new Error('No enabled evidence mapped to ' + sid);
-        const weights = normalizeWeights(active, screen.profile);
+        const weights = active.length ? normalizeWeights(active, screen.profile) : {};
         const weighted = active.reduce((sum, p) => sum + scores[p] * weights[p], 0);
         const relevant = product.filter((i) => i.screen_ids.includes(sid));
         const p0 = countP0(relevant), p1 = relevant.filter((i) => i.severity === 'P1').length;
-        const ceiling = p0 || blocked.has(sid) ? 7.9 : p1 >= 2 ? 8.7 : p1 ? 9.2 : 10;
-        const blockers = (list) => list.filter((i) => i.severity !== 'P2' && i.screen_ids.includes(sid)).length;
+        const flowBlockers = blockedBy.length;
+        const affected = (list) => list.filter((i) => i.severity !== 'P2' && i.screen_ids.includes(sid)).length;
+        for (const i of issues) {
+            if (i.severity === 'P0' && i.origin !== 'false_positive' && i.screen_ids.includes(sid))
+                blockedBy.push(i.origin + '_p0');
+        }
+        const critical = p0 || blockedBy.includes('unknown_p0') || blocked.has(sid);
+        const ceiling = critical ? 7.9 : p1 >= 2 ? 8.7 : p1 ? 9.2 : 10;
+        const composite = round(Math.min(weighted, ceiling));
+        const fixtureBlockers = affected(fixture), unknownBlockers = affected(unknown);
+        const needsWork = composite < gate.threshold || p1 || fixtureBlockers || unknownBlockers;
         return {
             ...screen,
+            status: blockedBy.length ? 'blocked' : needsWork ? 'work' : 'pass',
+            blocked_by: [...new Set(blockedBy)],
             panel_scores: scores,
             weights,
-            composite: round(Math.min(weighted, ceiling)),
+            composite,
             flow_blocker_count: flowBlockers,
             product_p0: p0,
             product_p1: p1,
-            fixture_blockers: blockers(fixture),
-            unknown_blockers: blockers(unknown),
+            fixture_blockers: fixtureBlockers,
+            unknown_blockers: unknownBlockers,
         };
     });
     const values = rows.map((r) => r.composite).sort((a, b) => a - b);
@@ -256,6 +290,8 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
         global_average: avg,
         median: round((values[mid] + values[Math.floor((values.length - 1) / 2)]) / 2),
         pass_count: passes,
+        score_pass_count: passes,
+        screen_pass_count: rows.filter((r) => r.status === 'pass').length,
         per_shell: grouped('shell'),
         per_theme: themes,
         parity_delta: parity,
@@ -316,6 +352,9 @@ export function computePruningPlan(card, changedFiles, diffReport, sharedGlobs =
         ...(diffReport?.expected_changed ?? []),
     ]);
     const blocked = new Set(), eligible = new Map();
+    for (const b of card.blockers ?? [])
+        if (b.panel)
+            blocked.add(b.panel);
     for (const issue of [
         ...(card.product_issues ?? []),
         ...(card.fixture_issues ?? []),
@@ -331,6 +370,9 @@ export function computePruningPlan(card, changedFiles, diffReport, sharedGlobs =
     for (const row of card.screens) {
         const paths = row.source_paths ?? [];
         const clean = !(shared ||
+            row.status === 'blocked' ||
+            row.blocked_by?.length ||
+            row.flow_blocker_count ||
             touched.has(row.screen_id) ||
             (changes.size && !paths.length) ||
             paths.some((p) => changes.has(normal(p))) ||

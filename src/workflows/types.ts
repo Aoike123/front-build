@@ -151,7 +151,7 @@ export interface P2TracePhase2 {
 
 export interface ProbeResult {
   probe_id: string;
-  status: 'PASS' | 'WARN' | 'FAIL' | 'BLOCKER';
+  status: 'PASS' | 'WARN' | 'FAIL' | 'BLOCKER' | 'UNTESTED';
   score: number;
   mapped_screens: string[];
   notes: string;
@@ -175,7 +175,7 @@ export interface P4Motion {
 
 export interface FlowResult {
   flow_id: string;
-  status: 'PASS' | 'WARN' | 'FAIL' | 'BLOCKER';
+  status: 'PASS' | 'WARN' | 'FAIL' | 'BLOCKER' | 'UNTESTED';
   score: number;
   mapped_screens: string[];
   notes: string;
@@ -226,6 +226,8 @@ export interface StopGate {
   threshold: number;
 }
 export interface ScoredScreen extends EvidenceScreen {
+  status?: 'pass' | 'work' | 'blocked';
+  blocked_by?: string[];
   panel_scores: PanelScores;
   weights: PanelScores;
   composite: number;
@@ -237,6 +239,7 @@ export interface ScoredScreen extends EvidenceScreen {
   flow_blocker_count?: number;
 }
 export interface ScoredIssue {
+  zone?: string;
   panel: Panel;
   origin: TracedOrigin;
   severity: Severity;
@@ -247,7 +250,7 @@ export interface ScoredIssue {
   fix_hint?: string;
 }
 export interface Blocker {
-  code: 'p2_blocked' | 'panel_blocker' | 'removed_screens' | 'state_not_ready' | 'capture_error';
+  code: 'p2_blocked' | 'panel_blocker' | 'removed_screens' | 'state_not_ready' | 'capture_error' | 'missing_probe_evidence';
   panel?: Panel;
   subject: string;
   detail?: string;
@@ -258,6 +261,8 @@ export interface Scorecard {
   global_average: number;
   median: number;
   pass_count: number;
+  score_pass_count?: number;
+  screen_pass_count?: number;
   per_shell: Record<string, number>;
   per_theme: Record<string, number>;
   parity_delta: number | null;

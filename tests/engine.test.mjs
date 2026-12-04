@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { crc32, deflateSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
-import { decodePng, diffPngPair, checkPngSanity, compareRounds } from '../dist/engine/pixel-diff.js';
+import { decodePng, diffPngPair, checkPngSanity, compareRounds, stripPngMetadata } from '../dist/engine/pixel-diff.js';
 import {
   normalizeWeights,
   buildSemanticSlices,
@@ -47,7 +47,7 @@ import {
   sha256Hex,
   runCommand,
 } from '../dist/engine/fs-utils.js';
-import { copyImages, generateRoundReport } from '../dist/engine/report-gen.js';
+import { buildDecision, copyImages, formatScore, generateAuditReport, generateRoundReport, generateSpotVerifyReport } from '../dist/engine/report-gen.js';
 
 const temp = (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'fb-engine-')));
@@ -198,13 +198,37 @@ const screen = (id, theme = 'dark') => ({
   domain: 'home',
   viewport: '7x5',
 });
+test('PNG budgets precede decoding, metadata stripping preserves palette and alpha-only changes', (t) => {
+  const dir = temp(t), p = (name) => path.join(dir, name);
+  const { hdr, body, end, h, palette } = pixels(3);
+  const png = (alpha, metadata = []) => Buffer.concat([
+    signature, hdr, chunk('PLTE', palette.fill(80)), chunk('tRNS', Buffer.from(alpha)),
+    ...metadata, body, end,
+  ]);
+  const clear = png([0, 0]), mixed = png([0, 255]);
+  assert.deepEqual(stripPngMetadata(png([0, 255], [chunk('tEXt', Buffer.from('secret')), chunk('pHYs', Buffer.alloc(9))])), mixed);
+  fs.writeFileSync(p('clear'), clear);
+  fs.writeFileSync(p('mixed'), mixed);
+  const diff = diffPngPair(p('clear'), p('mixed'));
+  assert.ok(diff.changed_ratio > 0 && diff.mean_abs_delta > 0);
+  assert.deepEqual(checkPngSanity([p('clear'), p('mixed')]).blank, [p('clear')]);
+  for (const color of [4, 6]) {
+    const sample = pixels(color);
+    assert.equal(decodePng('', sample.bytes).alpha[0], 29 * (color === 4 ? 1 : 3));
+  }
+  h.writeUInt32BE(8_000_001);
+  assert.throws(() => decodePng('', Buffer.concat([signature, chunk('IHDR', h), end])), /pixel budget/);
+  assert.throws(() => diffPngPair(p('mixed'), p('clear'), 4, { maxFileBytes: 8 }), /byte budget/);
+  fs.truncateSync(p('mixed'), 50 * 1024 * 1024 + 1);
+  assert.throws(() => decodePng(p('mixed')), /byte budget/);
+});
 const manifest = (screens) => ({ tier: 'tier2', schema_version: '2.0', generated_at: 'now', screens });
-test('report separates matching findings by severity and uses the scorecard pass count', (t) => {
+test('report separates matching findings by severity and counts passing screens', (t) => {
   const image = path.join(temp(t), 'screen.png');
   fs.writeFileSync(image, pixels().bytes);
   const screens = ['A', 'B'].map((id) => ({ ...screen(id), path: image }));
   const evidence = manifest(screens);
-  const finding = { origin: 'unknown', summary: 'Text is clipped', rule_tag: 'clipping' };
+  const finding = { origin: 'unknown', summary: 'Text is clipped', rule_tag: 'clipping', zone: 'Header', file_line: 'ui.ts:7' };
   const card = computeRoundScore(evidence, ['P2'], [], [{
     screen_verdicts: screens.map((s) => ({ screen_id: s.screen_id, micro_score: 10, status: 'pass' })),
     traced_defects: [
@@ -213,12 +237,188 @@ test('report separates matching findings by severity and uses the scorecard pass
     ],
   }]);
   const report = generateRoundReport(card, evidence, {}, 'skills/frontbuild');
-  assert.equal(card.pass_count, 2);
-  assert.match(report, /^> [^\n]*Passing screens 2\/2/m);
-  assert.match(report, /### 1\. Text is clipped\s+- P0 · Critical[^\n]*Affected screens \(1\) · A$/m);
+  assert.equal(card.screens[0].composite, 7.9);
+  assert.equal(card.score_pass_count, 1);
+  assert.equal(card.pass_count, card.score_pass_count);
+  assert.match(report, /^> [^\n]*Passing screens 1\/2$/m);
+  assert.match(report, /Panels reviewed · Detail review/);
+  assert.match(report, /### 1\. Text is clipped\s+- \*\*Severity\*\* P0 · Critical · \*\*Panel\*\* Detail review · \*\*Origin\*\* Unattributed\n- \*\*Affected screens \(1\)\*\* A\n- \*\*Zone\*\* Header\n- \*\*Location\*\* `ui.ts:7`/);
   assert.match(report, /## P2 detail suggestions\s+- Detail review · Unattributed · B · Text is clipped$/m);
   assert.match(report, /\| A<br>[^\n]+❌ Blocked \| 1 \|/);
   assert.match(report, /\| B<br>[^\n]+✅ Pass \| 0 \|/);
+});
+
+test('missing mapped probes block screens and panels, including empty and partially matched results', () => {
+  for (const [index, [panel, field, list, key]] of [
+    ['P3', 'mapped_lifecycle_probes', 'probe_results', 'probe_id'],
+    ['P4', 'mapped_motion_probes', 'probe_results', 'probe_id'],
+    ['P5', 'mapped_flows', 'flow_results', 'flow_id'],
+  ].entries()) {
+    const evidence = manifest([{ ...screen('A'), [field]: ['present', 'absent'] }]);
+    const entry = { [key]: 'present', mapped_screens: ['A'], status: 'PASS', score: 10 };
+    for (const results of [[], [entry], [entry, { ...entry, [key]: 'absent', status: 'UNTESTED' }]]) {
+      const args = [null, null, null];
+      args[index] = { dimension_score: 10, issues: [], [list]: results };
+      const card = computeRoundScore(evidence, [panel], [], [], ...args);
+      assert.deepEqual(card.blockers.map((b) => [b.code, b.panel, b.subject, b.detail]),
+        (results.length ? ['absent'] : ['present', 'absent']).map((id) => ['missing_probe_evidence', panel, id, 'A']));
+      const row = card.screens[0];
+      assert.equal(row.panel_scores[panel], results.length ? 10 : undefined);
+      assert.equal(row.status, 'blocked');
+      assert.deepEqual(row.blocked_by, ['missing_probe_evidence']);
+      assert.equal(card.score_pass_count, Number(results.length > 0));
+      assert.equal(card.screen_pass_count, 0);
+      assert.equal(card.stop_gate_passed, false);
+      const plan = computePruningPlan(card, []);
+      assert.deepEqual([plan.retained_screens, plan.pruned_panels], [['A'], []]);
+      const report = generateRoundReport(card, evidence, {}, '', null, {}, null, [], undefined, { 's.png': 's.png' });
+      assert.match(report, /Passing screens 0\/1/);
+    }
+    const clean = computeRoundScore(manifest([screen('A')]), [panel], [], [],
+      ...['P3', 'P4', 'P5'].map((p) => p === panel ? {
+        dimension_score: 10, issues: [], [list]: [entry, { ...entry, [key]: 'external', mapped_screens: [], status: 'BLOCKER' }],
+      } : null));
+    assert.deepEqual(computePruningPlan(clean, []).pruned_panels, []);
+  }
+});
+
+test('P4 synthesizes a major product issue for an unreported reduced-motion failure', () => {
+  const evidence = manifest([{ ...screen('A'), mapped_motion_probes: ['move'] }, screen('B')]);
+  const p4 = { reduced_motion_pass: false, issues: [],
+    probe_results: [{ probe_id: 'move', score: 10, status: 'PASS', mapped_screens: ['A', 'B'] }] };
+  const score = () => computeRoundScore(evidence, ['P4'], [], [], null, p4);
+  const card = score();
+  assert.deepEqual(card.product_issues, [{ panel: 'P4', severity: 'P1', origin: 'product', rule_tag: 'RM-auto',
+    summary: 'Reduced-motion check failed', screen_ids: ['A'] }]);
+  assert.deepEqual(card.screens.map((s) => s.status), ['work', 'pass']);
+  p4.issues.push({ ...card.product_issues[0], rule_tag: 'RM-1' });
+  assert.equal(score().product_issues.length, 1);
+});
+
+test('visual flaws match traced issues by screen, severity, rule and zone across wording changes', () => {
+  const flaw = { severity: 'P1', rule_tag: 'R', zone: 'footer', detail: 'Text cut off' };
+  const visual = [{ screens: ['A', 'B'].map((screen_id) => ({ screen_id,
+    ...Object.fromEntries(DIMENSIONS.map((d) => [d, 10])),
+    flaws: screen_id === 'A' ? [flaw, { ...flaw, zone: 'header' }, { ...flaw, rule_tag: 'S' }, { ...flaw, severity: 'P2' }] : [flaw],
+  })) }];
+  const trace = [{ screen_verdicts: ['A', 'B'].map((screen_id) => ({ screen_id, status: 'pass', micro_score: 10 })),
+    traced_defects: [{ ...flaw, origin: 'product', screen_ids: ['A'], summary: 'Clipped label' }] }];
+  const card = computeRoundScore(manifest([screen('A'), screen('B')]), ['P1', 'P2'], visual, trace);
+  assert.deepEqual(card.product_issues.filter((i) => i.panel === 'P1').map((i) => [i.screen_ids[0], i.severity, i.rule_tag, i.zone]),
+    [['A', 'P1', 'R', 'header'], ['A', 'P1', 'S', 'footer'], ['A', 'P2', 'R', 'footer'], ['B', 'P1', 'R', 'footer']]);
+});
+
+test('role schemas enforce populated evidence, Unicode lengths and known keywords at load', () => {
+  const book = readJson('skills/frontbuild/roles/schemas.json');
+  const visual = inlineSchema(book.definitions.p1_screen_eval, book).properties;
+  assert.throws(() => validateSchema({}, visual.zones_inspected));
+  assert.throws(() => validateSchema([''], visual.cited_rules));
+  for (const name of ['p3_lifecycle', 'p4_motion', 'p5_usability']) {
+    const schema = inlineSchema(book.panels[name], book).properties;
+    const list = schema.probe_results ?? schema.flow_results;
+    assert.throws(() => validateSchema([], list));
+    validateSchema('UNTESTED', list.items.properties.status);
+    if (schema.filmstrips_inspected) assert.throws(() => validateSchema([], schema.filmstrips_inspected));
+  }
+  const text = { minLength: 1, maxLength: 1, pattern: '^😀$' };
+  validateSchema('😀', text);
+  for (const bad of ['', '😀😀', 'x']) assert.throws(() => validateSchema(bad, text));
+  assert.throws(() => validateSchema([1, 2], { maxItems: 1 }));
+  book.panels.p5_usability.properties.extra = { minItem: 1 };
+  assert.throws(() => inlineSchema(book.panels.p4_motion, book), /Unknown schema keyword: minItem/);
+  assert.throws(() => validateSchema({}, { properties: { unused: { typo: true } } }), /Unknown schema keyword/);
+});
+
+test('Chinese score and round cues are removed from blind facts and anchors while preserving lines', () => {
+  const cues = ['第12轮', '第十二轮', '上一轮', '均分：9.41', '目标 9.5 分', '历史分 8.75', '第３輪', '目標 9.x 分'];
+  for (const cue of cues) assert.equal(lintStyleAnchor(cue).ok, false, cue);
+  assert.equal(scrubAnchorPreserveLines(cues.map((v) => '留白 ' + v).join('\r\n')), cues.map(() => '留白').join('\r\n'));
+  assert.deepEqual(sanitizeFactsForBlindP1([{ summary: cues.join(' ') + ' 对比清楚' }]), [{ summary: '对比清楚' }]);
+});
+
+test('localized decisions put the recommended action first and bind every approval to archive', () => {
+  const evidence = manifest([screen('A')]);
+  const card = computeRoundScore(evidence, ['P2'], [], [{ screen_verdicts: [{ screen_id: 'A', micro_score: 10, status: 'blocked' }] }]);
+  for (const [next_action, mode, plateau, expected] of [
+    ['spot_verify', 'polish', false, ['verify', 'approve_archive', 'reject']],
+    ['await_user_decision', 'polish', false, ['approve_archive', 'verify', 'reject']],
+    ['archive', 'polish', false, ['approve_archive']],
+    ['fix_and_continue', 'polish', false, ['continue', 'approve_anyway', 'verify']],
+    ['stop', 'audit', false, ['end', 'start_polish']],
+    ['stop', 'polish', true, ['accept', 'extend']],
+    ['stop', 'polish', false, ['extend', 'accept']],
+  ]) {
+    card.plateau_triggered = plateau;
+    const contract = { next_action, mode, locale: 'zh-CN', round_index: 2, max_rounds: 3, auto: false };
+    const decision = buildDecision(card, contract);
+    assert.equal(decision.recommended, expected[0]);
+    assert.deepEqual(decision.options.map((o) => o.id), expected);
+    const report = generateRoundReport(card, evidence, contract, '', null, {}, null, [], undefined, { 's.png': 's.png' });
+    const list = report.split('## 需要你决定\n\n')[1].split('\n\n')[0];
+    assert.equal(list.match(/^- /gm).length, expected.length);
+    assert.ok(list.startsWith('- **推荐 · ' + decision.options[0].label + '**'));
+    for (const option of decision.options) {
+      assert.ok(list.includes(option.label) && list.includes(option.effect));
+      if (['approve_anyway', 'approve_archive', 'accept'].includes(option.id)) {
+        assert.deepEqual(option.next, { tool: 'frontbuild_finish', args: { action: 'archive', user_decision: 'approve' } });
+        assert.match(list, /\n  归档前/);
+      }
+    }
+  }
+});
+
+test('near-threshold scores agree with the gate in both locales, trend and audit', () => {
+  assert.equal(formatScore(9.489, 9.5), '9.49');
+  assert.equal(formatScore(9.496, 9.5), '9.4960 (0.0040 below threshold)');
+  assert.equal(formatScore(9.5002, 9.5), '9.5002 (0.0002 above threshold)');
+  assert.equal(formatScore(9.49999, 9.5), '9.5000 (at threshold)');
+  const evidence = manifest([screen('A')]);
+  const card = computeRoundScore(evidence, ['P2'], [], [{ screen_verdicts: [{ screen_id: 'A', micro_score: 9.496, status: 'pass' }] }]);
+  assert.equal(card.stop_gate_passed, false);
+  const contract = { locale: 'zh', next_action: 'fix_and_continue', mode: 'polish', round_index: 2, max_rounds: 3, auto: false };
+  const report = generateRoundReport(card, evidence, contract, '', null, {}, null, [{ global_average: 9.2 }], undefined, { 's.png': 's.png' });
+  assert.match(report, /平均分 9\.4960 \(差 0\.0040 达标\)/);
+  assert.match(report, /\| 9\.4960 \(差 0\.0040 达标\) \|/);
+  assert.match(report, /y-axis "平均分" 8\.7 --> 10\n +line \[9\.20, 9\.4960\]/);
+  const audit = generateAuditReport(card, contract, 'skills/frontbuild', {});
+  assert.match(audit, /\| 会话模式 \| 打磨 \|/);
+  assert.match(audit, /\| 下一步 \| 修复后继续 \|/);
+  assert.match(audit, /\| rubrics\/micro\/break-ui.md \|/);
+  assert.match(audit, /## 已排除的误判\n\n无。/);
+  assert.ok(audit.includes('9.4960 (差 0.0040 达标)'));
+  assert.doesNotMatch(audit, /归一化权重|skills\/frontbuild/);
+});
+
+test('round comparisons match issue identity per screen and evidence groups share no screenshots', () => {
+  const screens = ['A', 'B', 'C', 'D', 'E'].map((id) => ({ ...screen(id), path: id + '.png' }));
+  const evidence = manifest(screens);
+  const score = (n, issues) => computeRoundScore(evidence, ['P2'], [], [{
+    screen_verdicts: screens.map((s) => ({ screen_id: s.screen_id, micro_score: n, status: 'pass' })),
+    traced_defects: issues,
+  }]);
+  const issue = { severity: 'P1', origin: 'fixture', rule_tag: 'CLIP', zone: 'footer', summary: 'Old wording' };
+  const prior = score(10, [{ ...issue, screen_ids: ['A', 'B'] }]);
+  const current = score(9.3, [{ ...issue, screen_ids: ['B', 'C'], summary: 'New wording' },
+    { ...issue, screen_ids: ['A'], zone: 'header' }]);
+  const diff = { screens: Object.fromEntries(screens.map((s) => [s.screen_id, { changed_ratio: 1 }])) };
+  const links = Object.fromEntries(screens.map((s) => [s.path, s.path]));
+  const report = generateRoundReport(current, evidence, {}, '', null, diff, null, [], undefined, links, prior);
+  assert.match(report, /## Compared with last round\s+> \[!WARNING\]\n> Average dropped from 10.00 to 9.30/);
+  assert.match(report, /Fixed issues \(1\)[\s\S]*footer · A · Old wording/);
+  assert.match(report, /New issues \(2\)[\s\S]*footer · C · New wording[\s\S]*header · A/);
+  assert.match(report, /Persisting issues \(1\)[\s\S]*footer · B · New wording/);
+  const images = report.split('## Screenshot evidence')[1].match(/<\w\.png>/g);
+  assert.deepEqual(images.sort(), ['<D.png>', '<E.png>']);
+});
+
+test('spot verification reports refreshed evidence, confirmed clearances and the next step', (t) => {
+  const file = path.join(temp(t), 'same.png');
+  fs.writeFileSync(file, pixels().bytes);
+  const pairs = [{ screen_id: 'A', before: file, after: file }];
+  const report = generateSpotVerifyReport(pairs);
+  assert.match(report, /## Conclusion[\s\S]*All selected screens refreshed · ✅ Yes[\s\S]*Blockers confirmed cleared · 0[\s\S]*Next step/);
+  const partial = generateSpotVerifyReport(pairs, null, 'zh', undefined, undefined, undefined, { all_refreshed: false, blockers_cleared: 2 });
+  assert.match(partial, /已全部刷新 · ❌ 否[\s\S]*已确认解除的阻断项 · 2[\s\S]*下一步 · 补拍/);
 });
 
 test('weights, slices, caps, attribution, calibration, parity, plateau and evidence gates', () => {

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertUnlinked, childPath, readJson, sha256Hex, sourcePath, writeBytesAtomic, writeJsonAtomic } from './fs-utils.js';
-import { normalizeWeights } from './scoring.js';
+import { normalizeWeights, round } from './scoring.js';
 import { diffPngPair } from './pixel-diff.js';
 import { metricLabel, resolveCatalog, t } from './i18n.js';
 export const RUBRICS = {
@@ -110,6 +110,8 @@ function cell(catalog, value) {
         .replace(/[\r\n]+/g, ' ');
 }
 function table(catalog, headers, rows) {
+    if (!rows.length)
+        return t(catalog, 'none');
     return [headers, headers.map(() => '---'), ...rows]
         .map((row) => '| ' + row.map((v) => cell(catalog, v)).join(' | ') + ' |')
         .join('\n');
@@ -137,44 +139,80 @@ export function nextRoundAction(card, mode, auto, round, max) {
         return auto ? 'archive' : 'spot_verify';
     return card.plateau_triggered || round >= max ? 'stop' : 'fix_and_continue';
 }
-function decision(catalog, contract, plateau, count, blocked) {
-    const tr = t.bind(null, catalog);
-    function choices(action, consequence, alternatives = []) {
-        const first = '**' +
-            tr(action) +
-            '** ' +
-            tr(consequence, {
-                count,
-                next: contract.round_index + 1,
-                max: contract.max_rounds,
-            });
-        return [
-            first,
-            ...alternatives.map((key) => {
-                const condition = blocked && (key === 'approveAnyway' || key === 'accept') ? ' ' + tr('archiveCondition') : '';
-                return '- ' + tr(key) + condition;
-            }),
-        ].join('\n\n');
-    }
+export function buildDecision(card, contract) {
+    const tr = t.bind(null, resolveCatalog(contract.locale));
+    const finish = 'frontbuild_finish', session = 'frontbuild_session';
+    const archive = { tool: finish, args: { action: 'archive', user_decision: 'approve' } };
+    const status = { tool: session, args: { action: 'status' } };
+    const polish = { tool: session, args: { action: 'start', mode: 'polish' } };
+    const verify = [...card.screens].sort((a, b) => Number(b.status === 'blocked') - Number(a.status === 'blocked') ||
+        a.composite - b.composite).slice(0, 3).map((s) => s.screen_id);
+    const options = {
+        verify: ['verifyFirst', 'verifyConsequence', { tool: finish, args: { action: 'spot_verify', screen_ids: verify } }],
+        approve_archive: ['archiveDirectly', 'autoConsequence', archive],
+        reject: ['reject', 'rejectEffect', status],
+        continue: ['continue', 'continueConsequence', { tool: 'frontbuild_fix_gate', args: { action: 'prepare' } }],
+        approve_anyway: ['approveAnyway', 'acceptEffect', archive],
+        extend: ['extend', 'extendEffect', { tool: session, args: { ...polish.args, max_rounds: Math.max(contract.round_index, contract.max_rounds) + 1 } }],
+        accept: ['accept', 'acceptEffect', archive],
+        start_polish: ['startPolish', 'polishEffect', polish],
+        end: ['endAudit', 'endEffect', status],
+    };
+    let ids;
     switch (contract.next_action) {
         case 'spot_verify':
-            return choices('verifyFirst', 'verifyConsequence', ['archiveDirectly', 'reject']);
+            ids = ['verify', 'approve_archive', 'reject'];
+            break;
+        case 'await_user_decision':
+            ids = ['approve_archive', 'verify', 'reject'];
+            break;
         case 'archive':
-            return choices('autoArchive', 'autoConsequence');
+            ids = ['approve_archive'];
+            break;
         case 'fix_and_continue':
-            return choices('continue', 'continueConsequence', ['approveAnyway', 'recapture']);
+            ids = ['continue', 'approve_anyway', 'verify'];
+            break;
         case 'stop':
-            if (contract.mode === 'audit')
-                return choices('auditOnly', 'auditConsequence', ['startPolish', 'endAudit']);
-            if (plateau)
-                return choices('reviewScope', 'scopeConsequence', ['accept']);
-            return choices('roundLimit', 'roundLimitConsequence', ['extend', 'accept']);
+            ids = contract.mode === 'audit' ? ['end', 'start_polish'] :
+                card.plateau_triggered ? ['accept', 'extend'] : ['extend', 'accept'];
+            break;
     }
+    return {
+        recommended: ids[0],
+        options: ids.map((id) => {
+            const [label, effect, next] = options[id];
+            return { id, label: tr(label), effect: tr(effect, { next: contract.round_index + 1, max: contract.max_rounds }), next };
+        }),
+    };
 }
+function renderDecision(card, contract, catalog, blocked) {
+    const decision = buildDecision(card, contract);
+    return decision.options.map(({ id, label, effect, next }) => {
+        const title = id === decision.recommended ? '**' + t(catalog, 'recommended') + ' · ' + label + '**' : label;
+        const condition = blocked && next.args.action === 'archive' ? '  \n  ' + t(catalog, 'archiveCondition') : '';
+        return '- ' + title + ' — ' + effect + condition;
+    }).join('\n');
+}
+function scoreParts(value, threshold) {
+    const score = round(value);
+    const gap = score - threshold;
+    const near = round(Math.abs(gap), 12) < 0.01;
+    return { near, gap, number: near ? score.toFixed(4) : round(score, 2).toFixed(2) };
+}
+export function formatScore(value, threshold, locale) {
+    const { number, near, gap } = scoreParts(value, threshold);
+    if (!near)
+        return number;
+    const key = gap < 0 ? 'belowThreshold' : gap > 0 ? 'aboveThreshold' : 'atThreshold';
+    const distance = Math.abs(gap);
+    const gapText = distance && distance < 0.00005 ? distance.toPrecision(2) : distance.toFixed(4);
+    return number + ' (' + t(resolveCatalog(locale), key, { gap: gapText }) + ')';
+}
+const gateText = (threshold) => threshold === round(threshold, 2) ? threshold.toFixed(2) : String(threshold);
 function groupIssues(issues) {
     const groups = new Map();
     for (const issue of issues) {
-        const key = JSON.stringify([issue.panel, issue.severity, issue.rule_tag, issue.summary]);
+        const key = JSON.stringify([issue.panel, issue.severity, issue.rule_tag, issue.zone, issue.summary]);
         const group = groups.get(key) ?? [];
         group.push(issue);
         groups.set(key, group);
@@ -194,6 +232,8 @@ export function generateAuditReport(card, contract, skillRoot, diff, pruning) {
     const tr = t.bind(null, catalog);
     const grid = (headers, rows) => table(catalog, headers.map((k) => tr(k)), rows);
     const panels = card.enabled_panels;
+    const multi = panels.length > 1;
+    const score = (v) => v === undefined ? null : formatScore(v, card.stop_gate.threshold, catalog);
     const weights = (values) => panels
         .filter((p) => values[p] !== undefined)
         .map((p) => tr(p) + ' ' + Number((values[p] * 100).toFixed(2)) + '%')
@@ -204,42 +244,42 @@ export function generateAuditReport(card, contract, skillRoot, diff, pruning) {
         '## ' + tr('reference'),
         grid(['setting', 'value'], [
             [tr('locale'), contract.locale ?? 'en'],
-            [tr('mode'), contract.mode],
+            [tr('mode'), tr(contract.mode === 'anchor' ? 'anchorMode' : contract.mode)],
             [tr('auto'), contract.auto],
             [tr('round_index'), contract.round_index],
             [tr('max_rounds'), contract.max_rounds],
-            [tr('nextAction'), contract.next_action],
-            [tr('gate'), tr(card.stop_gate.mode) + ' ≥ ' + card.stop_gate.threshold.toFixed(2)],
-            [tr('average'), card.global_average],
-            [tr('median'), card.median],
-            [tr('delta'), card.delta],
+            [tr('nextAction'), tr(contract.next_action)],
+            [tr('gate'), tr(card.stop_gate.mode) + ' ≥ ' + gateText(card.stop_gate.threshold)],
+            [tr('average'), score(card.global_average)],
+            [tr('median'), score(card.median)],
+            [tr('delta'), card.delta?.toFixed(4)],
         ]),
         '### ' + tr('anchor'),
         contract.style_anchor_summary?.replace(/^/gm, '> ') || tr('noAnchor'),
         '### ' + tr('rubrics'),
-        grid(['panel', 'rubricFile', 'lines'], panels.flatMap((p) => inventory[p].map((f) => [tr(p), f.path, f.line_count]))),
+        grid(['panel', 'rubricFile', 'lines'], panels.flatMap((p) => inventory[p].map((f) => [tr(p), portable(path.relative(skillRoot, f.path)), f.line_count]))),
         tr('bands'),
-        grid(['profile', 'weights'], ['A', 'B'].map((p) => [p, weights(normalizeWeights(panels, p))])),
+        ...(multi ? [grid(['profile', 'weights'], ['A', 'B'].map((p) => [p, weights(normalizeWeights(panels, p))]))] : []),
         '## ' + tr('matrix'),
         grid([
-            'screen', 'shell', 'theme', 'viewport', ...panels, 'weights', 'composite',
+            'screen', 'shell', 'theme', 'viewport', ...panels, ...(multi ? ['weights'] : []), 'composite',
             'productP0', 'productP1', 'captureAndUnattributedBlockers',
         ], card.screens.map((r) => [
             r.screen_id,
             r.shell,
             r.theme,
             r.viewport,
-            ...panels.map((p) => r.panel_scores[p]),
-            weights(r.weights),
-            r.composite,
+            ...panels.map((p) => score(r.panel_scores[p])),
+            ...(multi ? [weights(r.weights)] : []),
+            score(r.composite),
             r.product_p0,
             r.product_p1,
             r.fixture_blockers + r.unknown_blockers,
         ])),
         '## ' + tr('parity'),
         grid(['setting', 'group', 'value'], [
-            ...Object.entries(card.per_shell).map(([k, v]) => [tr('shell'), k, v]),
-            ...Object.entries(card.per_theme).map(([k, v]) => [tr('theme'), k, v]),
+            ...Object.entries(card.per_shell).map(([k, v]) => [tr('shell'), k, score(v)]),
+            ...Object.entries(card.per_theme).map(([k, v]) => [tr('theme'), k, score(v)]),
             [tr('parity_delta'), null, card.parity_delta],
             [tr('parity_warning'), null, card.parity_warning],
         ]),
@@ -266,10 +306,13 @@ export function generateAuditReport(card, contract, skillRoot, diff, pruning) {
     }
     return sections.join('\n\n') + '\n';
 }
-export function generateRoundReport(card, manifest, options, _skillRoot, artifactDir, diff = {}, _pruning, history = [], roundDir, stagedPaths) {
+export function generateRoundReport(card, manifest, options, _skillRoot, artifactDir, diff = {}, _pruning, history = [], roundDir, stagedPaths, previousCard) {
     const catalog = resolveCatalog(options.locale);
     const tr = t.bind(null, catalog);
-    const n = options.round_index ?? (history?.length ?? 0) + 1;
+    const priorAverage = previousCard?.global_average ?? history?.at(-1)?.global_average ??
+        (card.delta == null ? undefined : round(card.global_average - card.delta));
+    const lastRound = history?.at(-1)?.round_index ?? (history?.length || Number(priorAverage !== undefined));
+    const n = options.round_index ?? lastRound + 1;
     const { mode = 'polish', auto = false, max_rounds = 3 } = options;
     const contract = {
         ...options,
@@ -310,6 +353,8 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
         .filter((i) => i.severity === 'P0')
         .flatMap((i) => i.screen_ids));
     const all = [...issues, ...fixture];
+    const score = (value) => formatScore(value, card.stop_gate.threshold, catalog);
+    const shown = new Set();
     const major = all.filter((i) => i.severity !== 'P2');
     const count = blockers.length + major.length;
     const blocked = Boolean(blockers.length || card.product_p0 || card.fixture_p0 || card.unknown_p0);
@@ -318,7 +363,7 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
         const flows = r.flow_blocker_count ??
             Number(r.sanity?.state_ready === false) + Number(Boolean(r.sanity?.capture_error));
         const isBlocked = flows > 0 || criticalScreens.has(r.screen_id);
-        const status = isBlocked
+        const status = r.status ? { blocked: 'screenBlocked', work: 'screenWork', pass: 'screenPass' }[r.status] : isBlocked
             ? 'screenBlocked'
             : affected.length || r.composite < card.stop_gate.threshold
                 ? 'screenWork'
@@ -329,21 +374,45 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
     const alert = blocked ? 'CAUTION' : card.stop_gate_passed ? 'TIP' : 'WARNING';
     const sections = [
         '# ' + tr('roundTitle', { n, verdict }),
+        tr('panelsSubtitle', { panels: card.enabled_panels.map((p) => tr(p)).join(' · ') }),
         '> [!' +
             alert +
             ']\n> ' +
             tr('summary', {
-                average: card.global_average.toFixed(2),
-                threshold: card.stop_gate.threshold.toFixed(2),
+                average: score(card.global_average),
+                threshold: gateText(card.stop_gate.threshold),
                 count,
-                passing: card.pass_count,
+                passing: card.screen_pass_count ?? screenStates.filter((s) => s.status === 'screenPass').length,
                 total: rows.length,
-                panels: card.enabled_panels.map((p) => tr(p)).join(' · '),
             }),
         '## ' + tr('decision'),
-        decision(catalog, contract, card.plateau_triggered, count, blocked),
-        '## ' + tr('mustFix'),
+        renderDecision(card, contract, catalog, blocked),
     ];
+    if (previousCard)
+        sections.push('## ' + tr('compared'));
+    if (priorAverage !== undefined && card.global_average < priorAverage)
+        sections.push('> [!WARNING]\n> ' + tr('averageDropped', { before: score(priorAverage), after: score(card.global_average) }));
+    if (previousCard) {
+        const indexIssues = (c) => {
+            const indexed = new Map();
+            for (const i of [...c.product_issues, ...c.fixture_issues, ...c.unattributed_issues]) {
+                for (const sid of i.screen_ids.length ? i.screen_ids : ['']) {
+                    const key = JSON.stringify([i.panel, i.rule_tag, i.zone ?? '', sid]);
+                    indexed.set(key, [tr(i.panel), i.rule_tag, i.zone, sid, i.summary].filter(Boolean).join(' · '));
+                }
+            }
+            return indexed;
+        };
+        const prior = indexIssues(previousCard), current = indexIssues(card);
+        const changes = [
+            ['fixedIssues', [...prior].filter(([key]) => !current.has(key))],
+            ['newIssues', [...current].filter(([key]) => !prior.has(key))],
+            ['persistingIssues', [...current].filter(([key]) => prior.has(key))],
+        ];
+        for (const [key, entries] of changes)
+            sections.push('### ' + tr(key) + ' (' + entries.length + ')', entries.map(([, v]) => '- ' + cell(catalog, v)).join('\n') || tr('none'));
+    }
+    sections.push('## ' + tr('mustFix'));
     if (blockers.length)
         sections.push('### ' + tr('flowBlockers'), blockers.map((s) => '- ' + cell(catalog, s)).join('\n'));
     let number = 0;
@@ -352,16 +421,20 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
             sections.push(heading + ++number + '. ' + cell(catalog, i.summary), [
                 '- ' +
                     [
-                        tr(`severity${i.severity}`),
-                        tr(i.panel),
-                        i.origins.map((o) => tr(o)).join(', '),
-                        tr('affected', { count: i.screen_ids.length }) + ' · ' + display(catalog, i.screen_ids),
+                        '**' + tr('issueSeverity') + '** ' + tr(`severity${i.severity}`),
+                        '**' + tr('panel') + '** ' + tr(i.panel),
+                        '**' + tr('origin') + '** ' + i.origins.map((o) => tr(o)).join(', '),
                     ].join(' · '),
-                '- ' + tr('location') + ' · ' + (i.file_line || tr('notLocated')),
+                '- **' + tr('affected', { count: i.screen_ids.length }) + '** ' + display(catalog, i.screen_ids),
+                '- **' + tr('zone') + '** ' + (i.zone || '—'),
+                '- **' + tr('location') + '** ' + (i.file_line ? '`' + i.file_line + '`' : tr('notLocated')),
                 '- ' + tr('suggestion') + ' · ' + (i.fix_hint || tr('reviewArea')),
             ].join('\n'));
-            if (i.screen_ids.length)
-                sections.push(carousel(catalog, i.screen_ids.slice(0, 3).map((id) => shot(id)), paths));
+            if (i.screen_ids.length) {
+                const visible = i.screen_ids.slice(0, 3);
+                visible.forEach((id) => shown.add(id));
+                sections.push(carousel(catalog, visible.map((id) => shot(id)), paths));
+            }
         }
     }
     issueCards(issues.filter((i) => i.severity !== 'P2'));
@@ -393,21 +466,24 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
         sections.push(tr('none'));
     sections.push('## ' + tr('screenStatus'), table(catalog, [tr('screen'), tr('composite'), tr('status'), tr('count')], screenStates.map(({ row, status, count }) => [
         row.screen_id + '<br>' + [row.shell, row.theme, row.viewport].join(' · '),
-        row.composite.toFixed(2),
+        score(row.composite),
         tr(status),
         count,
     ])), '## ' + tr('trend'));
-    const points = [...(history ?? []), { round_index: n, global_average: card.global_average }];
+    const priorPoints = history?.length ? history : priorAverage === undefined ? [] : [{ round_index: n - 1, global_average: priorAverage }];
+    const points = [...priorPoints, { round_index: n, global_average: card.global_average }];
     sections.push(points.length === 1
         ? tr('firstRound')
         : [
             '```mermaid',
             'xychart-beta',
             '    x-axis [' + points.map((p, i) => 'R' + (p.round_index ?? i + 1)).join(', ') + ']',
-            '    y-axis "' + tr('average') + '" 0 --> 10',
-            '    line [' + points.map((p) => p.global_average).join(', ') + ']',
+            '    y-axis "' + tr('average') + '" ' + round(Math.max(0, Math.min(...points.map((p) => p.global_average)) - 0.5)) + ' --> 10',
+            '    line [' + points.map((p) => scoreParts(p.global_average, card.stop_gate.threshold).number).join(', ') + ']',
             '```',
         ].join('\n'));
+    if (points.length > 1)
+        sections.push(points.map((p, i) => 'R' + (p.round_index ?? i + 1) + ' · ' + score(p.global_average)).join(' / '));
     sections.push('## ' + tr('evidence'));
     const viewports = new Map();
     for (const row of rows) {
@@ -416,10 +492,10 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
         viewports.get(row.domain).add(row.viewport);
     }
     const threshold = card.stop_gate.threshold;
-    const best = screenStates.filter((s) => s.status === 'screenPass').slice(0, 3).map((s) => s.row);
+    const best = screenStates.filter((s) => !shown.has(s.row.screen_id) && s.status === 'screenPass').slice(0, 3).map((s) => s.row);
     const groups = [
         ['best', best],
-        ['near', rows.filter((r) => r.composite >= threshold - 0.7 && r.composite < threshold).slice(0, 3)],
+        ['near', rows.filter((r) => !shown.has(r.screen_id) && r.composite >= threshold - 0.7 && r.composite < threshold).slice(0, 3)],
         [
             'changed',
             rows.filter((r) => (diff?.screens?.[r.screen_id]?.changed_ratio ?? 0) > 0 || viewports.get(r.domain).size > 1),
@@ -432,9 +508,11 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
         ],
     ];
     for (const [title, group] of groups) {
-        if (!group.length)
+        const unique = group.filter((r) => !shown.has(r.screen_id));
+        if (!unique.length)
             continue;
-        sections.push('### ' + tr(title), carousel(catalog, group.map((r) => shot(r.screen_id, r.screen_id + ' · ' + r.composite.toFixed(2))), paths));
+        unique.forEach((r) => shown.add(r.screen_id));
+        sections.push('### ' + tr(title), carousel(catalog, unique.map((r) => shot(r.screen_id, r.screen_id + ' · ' + score(r.composite))), paths));
     }
     for (const k of ['filmstrips', 'flow_shots']) {
         if (manifest[k]?.length)
@@ -446,7 +524,7 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
     sections.push('[' + auditName + '](./' + auditName + ')');
     return sections.join('\n\n') + '\n';
 }
-export function generateSpotVerifyReport(pairs, artifactDir, locale, owner, reportDir, generatedFiles) {
+export function generateSpotVerifyReport(pairs, artifactDir, locale, owner, reportDir, generatedFiles, conclusion) {
     const catalog = resolveCatalog(locale);
     const images = pairs.flatMap((p) => [p.before, p.after]);
     const paths = imagePaths(images, artifactDir, owner, undefined, 'spot');
@@ -466,5 +544,10 @@ export function generateSpotVerifyReport(pairs, artifactDir, locale, owner, repo
             [t(catalog, 'after'), p.after],
         ], paths));
     }
+    const refreshed = conclusion?.all_refreshed ?? pairs.length > 0;
+    sections.push('## ' + t(catalog, 'conclusion'), [
+        t(catalog, 'refreshed') + ' · ' + t(catalog, refreshed ? 'yes' : 'no'),
+        t(catalog, 'clearedCount', { count: conclusion?.blockers_cleared ?? 0 }),
+    ].join('  \n'), t(catalog, refreshed ? 'spotNext' : 'spotRetry'));
     return sections.join('\n\n') + '\n';
 }

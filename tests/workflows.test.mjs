@@ -83,8 +83,8 @@ test('default English round recommends a decision and links its audit appendix',
   const report = fs.readFileSync(result.report_path, 'utf8');
   assert.doesNotMatch(report, /[\u4e00-\u9fff]/);
   assert.equal(result.next_action, 'spot_verify');
-  assert.match(report, /## Your decision\s+\*\*Recommended: Spot-verify key screens\.\*\* [^\n]+then approve and archive/);
-  assert.match(report, /\n- Approve and archive directly[^\n]+\s+- Reject this round/);
+  assert.match(report, /## Your decision\s+- \*\*Recommended · Spot-verify key screens\*\*/);
+  assert.match(report, /\n- Approve and archive [^\n]+\s+- Reject this round/);
   assert.equal(result.audit_path, path.join(ctx.round(1), 'audit.md'));
   assert.equal(fs.readFileSync(result.audit_path, 'utf8'), fs.readFileSync(path.join(ctx.round(1), 'frontbuild-r1.audit.md'), 'utf8'));
 });

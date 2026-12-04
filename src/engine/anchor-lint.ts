@@ -14,8 +14,16 @@ export const PATH = unicodePattern(
 export const SELECTOR = unicodePattern(
   /(?<![\p{L}\p{N}_.])\.[a-z_][\p{L}\p{N}_-]*|--[a-z]+-[\p{L}\p{N}_-]+|#(?!(?:[a-f0-9]{3,4}|[a-f0-9]{6}|[a-f0-9]{8})\b)[a-z_][\p{L}\p{N}_-]*/iu,
 );
-export const GOAL = unicodePattern(
+const goalPattern = unicodePattern(
   /\b\d+(?:\.\d+)?\s*\/\s*10\b|(?:target[_ -]?score|stop[_ -]?gate|目标分|停线|历史均分|上轮)(?:\s*[:=≥>]*\s*\d+(?:\.\d+)?)?|(?:>=|≥)\s*9\.5(?:0+)?\b|\b(?:score\s*(?:goal|target)|target|aim for|goal)\s*[:=≥>]*\s*\d+(?:\.\d+)?(?:\/10)?|(?<!\d)9\.50\b|\bround\s*\d+\b|\bR\d+\b(?:\s*[:=]?\s*\d+(?:\.\d+)?)?/i,
+);
+const chineseRound = /(?:第\s*(?:[\p{Nd}零〇一二三四五六七八九十百两兩]+|N)\s*[轮輪]|(?:上(?:一)?|本|前一)[轮輪])/iu;
+const scoreLabel = /(?:平均(?:得)?分|均分|得分|[评評]分|分[数數]?)/u;
+const chineseMetric = /(?:[历歷]史(?:平均|均|得|[评評])?分[数數]?|平均(?:得)?分|均分|停[线線]|目[标標](?:分[数數]?)?(?=\s*[:：=≥>为為是]*\s*\p{Nd})|目[标標]分)/u;
+const scoreValue = /(?:\s*[:：=≥>为為是]*\s*\p{Nd}+(?:[.．](?:\p{Nd}+|x))?(?:\s*\/\s*10)?(?:\s*分)?)?/iu;
+export const GOAL = new RegExp(
+  '(?:' + chineseRound.source + '(?:\\s*' + scoreLabel.source + ')?|' + chineseMetric.source + ')' +
+    scoreValue.source + '|' + goalPattern.source, 'iu',
 );
 export const INLINE_PATH = unicodePattern(
   /(?:[\p{L}\p{N}_@.+-]+[/\\])+[\p{L}\p{N}_.-]+\.[\p{L}\p{N}_]+(?::\d+)?/u,
