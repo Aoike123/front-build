@@ -64,7 +64,11 @@ function action<V extends string, P extends Fields, K extends FieldKey<P> = neve
   return contract({ action: lit(name), ...fields }, ['action', ...required]);
 }
 function step<V extends string, P extends Fields, K extends FieldKey<P> = never>(name: V, fields: P, required: K[] = []) {
-  return contract({ step: lit(name), run_id: str, ...round, ...fields }, ['step', 'run_id', ...required]);
+  return contract({
+    step: lit(name), run_id: str, ...round,
+    calibrate: { ...bool, description: 'Request visual calibration. Only takes effect on finalize.' },
+    ...fields,
+  }, ['step', 'run_id', ...required]);
 }
 const legacy = { style_anchor_path: str, baseline_doc_path: str, roadmap_doc_path: str, shots_dir: str };
 const screen = obj({ screen_id: str }, ['screen_id']);
@@ -149,7 +153,6 @@ export function createToolDefinitions(loadPanelSchema: (name: string) => JsonSch
           evidence_key: str, p2_traced: list(typed<P2TracePhase2>(loadPanelSchema('p2_trace_phase2'))),
         }, ['p2_traced', 'evidence_key']),
         withAnyOfRequired(step('finalize', {
-          calibrate: bool,
           p1_slices: list(typed<P1VisualSlice>(loadPanelSchema('p1_visual_slice'))),
           calibration: typed<P1Calibration>(loadPanelSchema('p1_calibration')),
         }), [['p1_slices'], ['calibration']]),

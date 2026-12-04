@@ -908,6 +908,27 @@ test('changes to either CSV mtime or size invalidate rows and their search index
   assert.deepEqual(search('bravo'), []);
 });
 
+test('replacing a CSV with the same size and mtime refreshes its search index', (t) => {
+  const file = path.join(temp(t), 'products.csv');
+  const replacement = file + '.tmp';
+  const timestamp = new Date('2026-01-01T00:00:00Z');
+  for (const [target, product] of [[file, 'Alpha'], [replacement, 'Bravo']]) {
+    fs.writeFileSync(target, 'Product Type\n' + product);
+    fs.utimesSync(target, timestamp, timestamp);
+  }
+  // Point the product search at the temporary CSV while retaining real filesystem metadata.
+  const { statSync, readFileSync } = fs;
+  t.mock.method(fs, 'statSync', (_, options) => statSync(file, options));
+  t.mock.method(fs, 'readFileSync', (_, options) => readFileSync(file, options));
+  clearDesignIndexCache();
+  t.after(clearDesignIndexCache);
+  const search = (query) => searchDomain(query, 'product').results.map((r) => r['Product Type']);
+  assert.deepEqual(search('alpha'), ['Alpha']);
+  fs.renameSync(replacement, file);
+  assert.deepEqual(search('bravo'), ['Bravo']);
+  assert.deepEqual(search('alpha'), []);
+});
+
 test('design ranking, rendered formats and persisted documents match their original snapshots', (t) => {
   const query = 'healthcare dashboard', project = 'Clinic', dir = temp(t);
   const system = buildDesignSystem(query, project);

@@ -347,12 +347,12 @@ function cachedCsv(file) {
         return;
     }
     const cached = cache.get(resolved);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size)
+    const version = [stat.mtimeMs, stat.size, stat.ctimeMs, stat.ino].join(':');
+    if (cached?.version === version)
         return cached;
     const rows = parseCsv(fs.readFileSync(resolved, 'utf8'));
     const entry = {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
+        version,
         rows: Object.freeze(rows.map((row) => Object.freeze(row))),
         indices: new Map(),
     };

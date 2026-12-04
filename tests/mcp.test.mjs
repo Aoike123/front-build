@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -184,7 +184,8 @@ test('tools/list and callTool agree on each action, step and conditional input',
     ],
     frontbuild_capture: [{}],
     frontbuild_judge: [
-      { step: 'beat1', run_id: 'r' }, trace, { ...finalize, p1_slices: [] },
+      { step: 'beat1', run_id: 'r' }, { step: 'beat1', run_id: 'r', calibrate: false },
+      trace, { ...trace, calibrate: true }, { ...finalize, p1_slices: [] },
       { ...finalize, calibration: { adjustments: [], cross_shell_findings: [], parity_summary: '' } },
     ],
     frontbuild_fix_gate: [{ action: 'prepare' }, { action: 'verify', results: [] }],
@@ -196,8 +197,9 @@ test('tools/list and callTool agree on each action, step and conditional input',
       { action: 'visual_picker', payload_path: 'p' },
     ],
     frontbuild_judge: [
-      { step: 'beat1', run_id: 'r', calibrate: true }, { ...trace, calibrate: true }, finalize,
+      { step: 'beat1', run_id: 'r', p1_slices: [] }, { ...trace, p2: [] }, finalize,
     ],
+    frontbuild_fix_gate: [{ action: 'prepare', results: [] }],
   };
   const c = client(t, 'line');
   const { result } = await c.request('tools/list');
@@ -228,6 +230,23 @@ test('tools/list and callTool agree on each action, step and conditional input',
   }
 });
 
+test('callTool replays a d53968b beat1 receipt with calibrate false', async (t) => {
+  const project = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-replay-')));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const { session } = await callTool('frontbuild_session', { project_root: project, action: 'start' });
+  const dir = path.join(project, '.frontbuild', 'changes', session.change_id, 'rounds', 'r1');
+  fs.mkdirSync(dir, { recursive: true });
+  // d53968b hashed the entire input with sorted keys, including an explicit false.
+  const input = { calibrate: false, project_root: project, run_id: 'legacy-run', step: 'beat1' };
+  const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+  const response = { run_id: input.run_id, round_index: 1, next_action: 'trace', evidence_key: 'legacy-key', tasks: [] };
+  fs.writeFileSync(path.join(dir, 'round_state.json'), JSON.stringify({
+    run_id: input.run_id, step: 'trace', trace_key: response.evidence_key,
+    receipt: { step: 'beat1', digest, response },
+  }));
+  assert.deepEqual(await callTool('frontbuild_judge', input), response);
+});
+
 test('CLI accepts a valid input and reports a judge field on the wrong step', (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-cli-'));
   t.after(() => fs.rmSync(project, { recursive: true, force: true }));
@@ -237,9 +256,9 @@ test('CLI accepts a valid input and reports a judge field on the wrong step', (t
   const start = cli('frontbuild_session', { action: 'start', change_id: 'cli' });
   assert.equal(start.status, 0, start.stderr);
   assert.equal(JSON.parse(start.stdout).session.change_id, 'cli');
-  const invalid = cli('frontbuild_judge', { step: 'beat1', run_id: 'r', calibrate: true });
+  const invalid = cli('frontbuild_judge', { step: 'beat1', run_id: 'r', p1_slices: [] });
   assert.equal(invalid.status, 1);
-  assert.match(invalid.stderr, /Unexpected field \$\.calibrate/);
+  assert.match(invalid.stderr, /Unexpected field \$\.p1_slices/);
 });
 
 for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['SIGTERM'])])
