@@ -1,12 +1,29 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { childPath, readJson, sha256Hex, skillRoot, writeJsonAtomic, writeTextAtomic, } from '../engine/fs-utils.js';
 import { sanitizeFactsForBlindP1, scrubAnchorPreserveLines } from '../engine/anchor-lint.js';
 import { captureWorkspaceSnapshot } from '../engine/spec-baseline.js';
 import { computeRoundScore, computePruningPlan } from '../engine/scoring.js';
-import { generateRoundReport } from '../engine/report-gen.js';
+import { generateAuditReport, generateRoundReport, nextRoundAction } from '../engine/report-gen.js';
+import { resolveCatalog } from '../engine/i18n.js';
 import { blindScreens, cleanNeutral, hashes, probeKeys, probeSchemas, reports, revision, } from './capture.js';
 import { sessionState, roundDir, packet, rubricPaths, validateReview } from './session.js';
+function summarizeAnchor(anchor, locale) {
+    const text = anchor.trim();
+    if (text.length <= 320)
+        return text;
+    const sentences = new Intl.Segmenter(resolveCatalog(locale), { granularity: 'sentence' });
+    let summary = '';
+    for (const line of text.split(/(?<=\n)/)) {
+        for (const { segment } of sentences.segment(line)) {
+            if ((summary + segment).trimEnd().length > 320)
+                return summary.trimEnd();
+            summary += segment;
+        }
+    }
+    return summary.trimEnd();
+}
 function traceKey(root) {
     return sha256Hex(JSON.stringify([
         revision(root),
@@ -42,7 +59,17 @@ export function judge(input) {
     if (state.step !== input.step && state.receipt?.step === input.step && state.receipt.digest === digest) {
         if (state.step === 'done')
             cleanNeutral(state);
-        return state.receipt.response;
+        const response = state.receipt.response;
+        if (!Array.isArray(response.tasks))
+            return response;
+        return {
+            ...response,
+            tasks: response.tasks.map((task) => {
+                if (!task || typeof task !== 'object' || Array.isArray(task) || 'output_language' in task)
+                    return task;
+                return { ...task, output_language: session.locale ?? 'en' };
+            }),
+        };
     }
     function checkpoint(response) {
         state.receipt = { step: input.step, digest, response };
@@ -109,14 +136,26 @@ export function judge(input) {
             plan.pruned_panels = [];
             plan.retained_screens = state.manifest.screens.map((s) => s.screen_id);
         }
-        const report = generateRoundReport(card, state.manifest, {
+        const next = nextRoundAction(card, session.mode, session.auto, state.round_index, session.max_rounds);
+        const contract = {
             round_index: state.round_index,
             max_rounds: session.max_rounds,
-            style_anchor_summary: state.anchor
-                ? state.anchor.slice(0, 320)
-                : '未启用审美基准（专项维度审查）',
-        }, skillRoot, state.artifact_dir, state.diff, plan, history);
+            locale: session.locale,
+            next_action: next,
+            mode: session.mode,
+            auto: session.auto,
+            style_anchor_summary: summarizeAnchor(state.anchor, session.locale),
+        };
+        const audit = generateAuditReport(card, contract, skillRoot, state.diff, plan);
+        const report = generateRoundReport(card, state.manifest, contract, skillRoot, state.artifact_dir, state.diff, plan, history, dir);
         const reportPath = childPath(dir, 'report.md'), artifact = childPath(state.artifact_dir, 'frontbuild-r' + state.round_index + '.md');
+        const auditPath = childPath(dir, 'audit.md');
+        const auditName = 'frontbuild-r' + state.round_index + '.audit.md';
+        writeTextAtomic(auditPath, audit);
+        writeTextAtomic(childPath(state.artifact_dir, auditName), audit);
+        // Both copies of the main report link to the named appendix in their own directory.
+        if (path.relative(state.artifact_dir, dir))
+            writeTextAtomic(childPath(dir, auditName), audit);
         writeTextAtomic(reportPath, report);
         writeTextAtomic(artifact, report);
         const cache = {
@@ -138,15 +177,6 @@ export function judge(input) {
         writeJsonAtomic(childPath(dir, 'scorecard.json'), card);
         writeJsonAtomic(childPath(dir, 'pruning_plan.json'), plan);
         writeJsonAtomic(childPath(dir, 'verdict_cache.json'), cache);
-        const next = session.mode === 'audit'
-            ? 'stop'
-            : card.stop_gate_passed
-                ? session.auto
-                    ? 'archive'
-                    : 'spot_verify'
-                : card.plateau_triggered || state.round_index >= session.max_rounds
-                    ? 'stop'
-                    : 'fix_and_continue';
         state.step = 'done';
         state.next_action = next;
         state.scorecard = card;
@@ -156,6 +186,7 @@ export function judge(input) {
             scorecard: card,
             pruning_plan: plan,
             report_path: reportPath,
+            audit_path: auditPath,
             artifact_path: artifact,
             next_action: next,
         });
@@ -206,7 +237,7 @@ export function judge(input) {
         }
         state.trace_key = phases.length ? traceKey(root) : undefined;
         state.step = 'trace';
-        state.pending_tasks = phases.map((p) => packet('p2_trace', 'P2', 'p2_trace_phase2', {
+        state.pending_tasks = phases.map((p) => packet('p2_trace', 'P2', 'p2_trace_phase2', session.locale, {
             project_root: root,
             slice_id: p.slice_id,
             defects: p.defects,
@@ -256,7 +287,7 @@ export function judge(input) {
                     const { mapped_screens, screen_ids, ...rest } = f;
                     return [{ ...rest, screen_ids: matched }];
                 });
-                return packet('p1_visual', 'P1', 'p1_visual_slice', {
+                return packet('p1_visual', 'P1', 'p1_visual_slice', session.locale, {
                     slice_id: slice.slice_id,
                     screens: blindScreens(state, slice),
                     style_anchor: scrubAnchorPreserveLines(state.anchor),
@@ -279,7 +310,7 @@ export function judge(input) {
         return {
             ...scope,
             next_action: 'finalize',
-            tasks: [packet('p1_calibration', 'P1', 'p1_calibration', { slices: visual })],
+            tasks: [packet('p1_calibration', 'P1', 'p1_calibration', session.locale, { slices: visual })],
         };
     const calibration = structuredClone(input.calibration ?? { adjustments: [], cross_shell_findings: [], parity_summary: '' });
     validateReview('p1_calibration', calibration);

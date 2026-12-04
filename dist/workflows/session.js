@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveCatalog } from '../engine/i18n.js';
 import { childPath, canonicalPath, readJson, writeJsonAtomic, skillRoot, createRunId, } from '../engine/fs-utils.js';
 import { detectProjectTier, initProjectProfile, createChange, importLegacyBaseline, } from '../engine/spec-baseline.js';
 import { normalizeWeights } from '../engine/scoring.js';
@@ -65,12 +66,17 @@ export function workRound(state, explicit) {
         return state.round_index + 1;
     return state.round_index;
 }
-export function sessionState(input) {
+function readStoredSession(input) {
     const home = projectHome(input.project_root);
     const id = input.change_id ?? readJson(childPath(home, 'active.json')).change_id;
     const state = readJson(childPath(childPath(childPath(home, 'changes'), id), 'session.json'));
     if (state.change_id !== id || path.relative(state.project_root, fs.realpathSync.native(input.project_root)))
         throw new Error('Session identity mismatch');
+    return state;
+}
+export function sessionState(input) {
+    const state = readStoredSession(input);
+    state.locale ??= 'en';
     return state;
 }
 export const anchorPath = (root) => childPath(childPath(projectHome(root), 'baseline'), 'style_anchor.md');
@@ -83,9 +89,10 @@ const roles = { P1: 'p1_visual', P2: 'p2_micro', P3: 'p3_lifecycle', P4: 'p4_mot
 export function rubricPaths(panel) {
     return RUBRICS[panel].map((p) => path.join(skillRoot, 'rubrics', p));
 }
-export function packet(kind, panel, schema, payload) {
+export function packet(kind, panel, schema, locale, payload) {
     return {
         kind,
+        output_language: locale ?? 'en',
         role_path: path.join(skillRoot, 'roles', roles[panel] + '.md'),
         rubric_paths: rubricPaths(panel),
         schema: panelSchema(schema),
@@ -105,18 +112,28 @@ export function validateReview(schema, value, panel) {
 export function session(input) {
     const root = fs.realpathSync.native(input.project_root), home = projectHome(root);
     if (input.action === 'status' || (input.action === 'start' && input.mode === 'resume')) {
-        const state = sessionState(input);
+        const resume = input.action === 'start';
+        const state = resume ? readStoredSession(input) : sessionState(input);
+        if (resume && state.locale === undefined) {
+            state.locale = input.locale ?? 'en';
+            saveSession(state);
+        }
         if (state.archived_round !== undefined)
             return { session: state, next_action: 'stop' };
         const checkpoint = childPath(roundDir(state), 'round_state.json');
         const round = fs.existsSync(checkpoint)
             ? readJson(checkpoint)
             : null;
+        if (resume && round?.pending_tasks?.some((task) => task.output_language === undefined)) {
+            for (const task of round.pending_tasks)
+                task.output_language ??= state.locale;
+            writeJsonAtomic(checkpoint, round);
+        }
         const needsAnchor = state.panels.includes('P1') && !fs.existsSync(anchorPath(root));
         return {
             session: state,
             run_id: round?.run_id,
-            tasks: input.action === 'start' ? round?.pending_tasks : undefined,
+            tasks: resume ? round?.pending_tasks : undefined,
             next_action: round?.next_action ?? round?.step ?? (needsAnchor ? 'anchor' : 'capture'),
         };
     }
@@ -136,9 +153,16 @@ export function session(input) {
         throw new Error('Invalid stop gate');
     const mode = input.mode ?? 'polish', max = positive(input.max_rounds ?? (mode === 'audit' ? 1 : 3), 'max_rounds');
     const profile = initProjectProfile(root, input.fast_gate_cmds, input.final_gate_cmds, input.redlines, undefined, input.fixture_tier ?? tier.recommended_tier, normalizeLanes(input.fixture_lanes));
-    const template = (name) => fs.readFileSync(path.join(skillRoot, 'templates', name + '.template.md'), 'utf8');
+    const locale = input.locale ?? 'en';
+    const catalog = resolveCatalog(locale);
+    function template(name) {
+        const base = path.join(skillRoot, 'templates', name);
+        const localized = base + '.' + catalog + '.template.md';
+        return fs.readFileSync(catalog !== 'en' && fs.existsSync(localized) ? localized : base + '.template.md', 'utf8');
+    }
     createChange(root, id, template('proposal'), template('spec_delta'), template('tasks'));
     const state = {
+        locale,
         project_root: root,
         change_id: id,
         mode,

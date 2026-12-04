@@ -97,17 +97,18 @@ export async function fixGate(input: FrontbuildFixGateInput, signal?: AbortSigna
       head: revision(root),
     };
     const current = protect(boundary);
+    const assignments = workers.map((worker) => ({ ...worker, output_language: session.locale ?? 'en' }));
     if (fs.existsSync(checkpoint)) {
       const saved = readJson<{ binding: string; results: FixWorkerResult[] }>(checkpoint);
       if (saved.binding !== binding(boundary, current, saved.results))
         throw new Error('Checkpoint hashes changed');
-      return { assignments: workers, redlines: profile.redlines, next_action: 'capture', cached: true };
+      return { assignments, redlines: profile.redlines, next_action: 'capture', cached: true };
     }
     writeJsonAtomic(file, boundary);
     return {
-      assignments: workers,
-      wave_a: input.wave_a,
-      wave_b: input.wave_b ?? [],
+      assignments,
+      wave_a: input.wave_a ? assignments[0] : undefined,
+      wave_b: input.wave_a ? assignments.slice(1) : assignments,
       redlines: profile.redlines,
       next_action: 'verify',
     };

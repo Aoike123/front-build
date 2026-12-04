@@ -234,6 +234,7 @@ export interface ScoredScreen extends EvidenceScreen {
   fixture_blockers: number;
   unknown_blockers: number;
   directly_touched?: boolean;
+  flow_blocker_count?: number;
 }
 export interface ScoredIssue {
   panel: Panel;
@@ -244,6 +245,12 @@ export interface ScoredIssue {
   rule_tag: string;
   file_line?: string;
   fix_hint?: string;
+}
+export interface Blocker {
+  code: 'p2_blocked' | 'panel_blocker' | 'removed_screens' | 'state_not_ready' | 'capture_error';
+  panel?: Panel;
+  subject: string;
+  detail?: string;
 }
 export interface Scorecard {
   enabled_panels: Panel[];
@@ -265,6 +272,7 @@ export interface Scorecard {
   false_positive_count: number;
   stop_gate: StopGate;
   blocker_reasons: string[];
+  blockers?: Blocker[];
   stop_gate_passed: boolean;
   plateau_triggered: boolean;
   delta: number | null;
@@ -277,6 +285,7 @@ export interface PruningPlan {
 }
 export type SessionMode = 'new' | 'audit' | 'polish' | 'resume' | 'spot' | 'anchor';
 export interface SessionState {
+  locale?: string;
   archived_round?: number;
   project_root: string;
   change_id: string;
@@ -309,6 +318,7 @@ export type FrontbuildSessionInput = ProjectInput &
   (
     | {
         action: 'start';
+        locale?: string;
         mode?: SessionMode;
         panels?: PanelInput[];
         auto?: boolean;

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
-import { session, roundDir } from '../dist/workflows/session.js';
+import { session, changeDir, roundDir } from '../dist/workflows/session.js';
 import { anchor } from '../dist/workflows/anchor.js';
 import { capture, formatLaneCommands } from '../dist/workflows/capture.js';
 import { judge } from '../dist/workflows/judge.js';
@@ -74,6 +74,80 @@ async function auditP1(ctx) {
     })),
   });
 }
+test('default English round recommends a decision and links its audit appendix', async (t) => {
+  const ctx = project(t, { panels: ['P1'] });
+  fs.writeFileSync(ctx.p('home.png'), samples[0]);
+  evidence(ctx, [shot('home', 'home.png')]);
+  const result = await auditP1(ctx);
+  const report = fs.readFileSync(result.report_path, 'utf8');
+  assert.doesNotMatch(report, /[\u4e00-\u9fff]/);
+  assert.equal(result.next_action, 'spot_verify');
+  assert.match(report, /## Your decision\s+\*\*Recommended: Spot-verify key screens\.\*\* [^\n]+then approve and archive/);
+  assert.match(report, /\n- Approve and archive directly[^\n]+\s+- Reject this round/);
+  assert.equal(result.audit_path, path.join(ctx.round(1), 'audit.md'));
+  assert.equal(fs.readFileSync(result.audit_path, 'utf8'), fs.readFileSync(path.join(ctx.round(1), 'frontbuild-r1.audit.md'), 'utf8'));
+});
+
+test('resume adopts the requested locale once and backfills only unlabeled pending tasks', (t) => {
+  const ctx = project(t);
+  const sessionFile = path.join(changeDir(ctx.state), 'session.json');
+  const stored = readJson(sessionFile);
+  delete stored.locale;
+  writeJsonAtomic(sessionFile, stored);
+  const checkpoint = path.join(ctx.round(1), 'round_state.json');
+  const round = {
+    step: 'beat1',
+    run_id: 'legacy-round',
+    pending_tasks: [{ kind: 'p2_blind', payload: { slice_id: 'one' } }, { kind: 'p3', output_language: 'ja' }],
+  };
+  writeJsonAtomic(checkpoint, round);
+
+  assert.equal(session({ ...ctx.base, action: 'status' }).session.locale, 'en');
+  assert.equal(readJson(sessionFile).locale, undefined);
+  const resume = { ...ctx.base, action: 'start', mode: 'resume' };
+  const resumed = session({ ...resume, locale: 'zh-CN' });
+  const expectedTasks = [{ ...round.pending_tasks[0], output_language: 'zh-CN' }, round.pending_tasks[1]];
+  assert.equal(resumed.session.locale, 'zh-CN');
+  assert.equal(readJson(sessionFile).locale, 'zh-CN');
+  assert.deepEqual(resumed.tasks, expectedTasks);
+  assert.deepEqual(readJson(checkpoint), { ...round, pending_tasks: expectedTasks });
+  assert.deepEqual(session({ ...resume, locale: 'en' }), resumed);
+  assert.equal(readJson(sessionFile).locale, 'zh-CN');
+});
+
+test('replaying beat1 after resume fills missing task languages without writing the cached receipt', async (t) => {
+  const ctx = project(t, { panels: ['P2'], locale: 'zh-CN' });
+  fs.writeFileSync(ctx.p('a.png'), samples[0]);
+  fs.writeFileSync(ctx.p('b.png'), samples[1]);
+  evidence(ctx, [shot('a', 'a.png'), { ...shot('b', 'b.png'), domain: 'editor' }]);
+  const cap = await capture({ ...ctx.base, manifest_path: 'manifest.json', max_per_slice: 1 });
+  const checkpoint = path.join(ctx.round(1), 'round_state.json');
+  const { neutral_dir } = readJson(checkpoint);
+  t.after(() => fs.rmSync(neutral_dir, { recursive: true, force: true }));
+  const beat = {
+    ...ctx.base, step: 'beat1', run_id: cap.run_id,
+    p2: cap.tasks.map(({ payload, rubric_paths }) => ({
+      slice_id: payload.slice_id,
+      screen_verdicts: payload.screens.map(({ screen_id }) => ({ screen_id, status: 'pass', micro_score: 10, summary: '通过' })),
+      defects: [],
+      rubrics_loaded: rubric_paths,
+    })),
+  };
+  judge(beat);
+  const round = readJson(checkpoint);
+  for (const tasks of [round.pending_tasks, round.receipt.response.tasks]) {
+    delete tasks[0].output_language;
+    tasks[1].output_language = 'ja';
+  }
+  writeJsonAtomic(checkpoint, round);
+  const resumed = session({ ...ctx.base, action: 'start', mode: 'resume' });
+  const before = fs.readFileSync(checkpoint);
+  const replay = judge(beat);
+  assert.deepEqual(replay, { ...round.receipt.response, tasks: resumed.tasks });
+  assert.deepEqual(replay.tasks.map((task) => task.output_language), ['zh-CN', 'ja']);
+  assert.deepEqual(fs.readFileSync(checkpoint), before);
+});
+
 test('anchor protects pre-existing dirty PRODUCT and DESIGN before publishing any files', async (t) => {
   const ctx = project(t);
   execFileSync('git', ['-C', ctx.root, 'init', '-q']);
@@ -256,7 +330,7 @@ test('end-to-end blind audit validates receipts, coverage, frozen trace, scoped 
   assert.equal(card.next_action, 'archive');
   assert.equal(card.scorecard.screens[0].screen_id, sid);
   assert.equal(card.scorecard.false_positive_count, 1);
-  assert.match(fs.readFileSync(card.report_path, 'utf8'), /Dismissed False Positives/);
+  assert.match(fs.readFileSync(card.audit_path, 'utf8'), /Dismissed False Positives/);
   assert.equal(fs.existsSync(neutral), false);
   assert.ok(fs.existsSync(card.artifact_path));
   const second = await capture({
@@ -571,7 +645,7 @@ test('specialist probe-only dimension runs end-to-end without style_anchor in a 
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-p3-only-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const base = { project_root: root, change_id: 'lifecycle-only' };
-  const started = session({ ...base, action: 'start', mode: 'polish', panels: ['lifecycle'], auto: true });
+  const started = session({ ...base, action: 'start', mode: 'polish', panels: ['lifecycle'], auto: true, locale: 'zh-CN' });
   assert.equal(started.next_action, 'capture');
   assert.deepEqual(started.session.panels, ['P3']);
   const p = (n) => path.join(root, n);
@@ -589,6 +663,7 @@ test('specialist probe-only dimension runs end-to-end without style_anchor in a 
   t.after(() => fs.rmSync(state.neutral_dir, { recursive: true, force: true }));
   assert.equal(cap.tasks.length, 1);
   assert.equal(cap.tasks[0].kind, 'p3');
+  assert.equal(cap.tasks[0].output_language, 'zh-CN');
   const judged = judge({
     ...base,
     run_id: cap.run_id,
@@ -602,7 +677,10 @@ test('specialist probe-only dimension runs end-to-end without style_anchor in a 
   });
   assert.equal(judged.next_action, 'archive');
   assert.equal(judged.scorecard.global_average, 9.8);
-  assert.match(fs.readFileSync(judged.report_path, 'utf8'), /交互与无障碍/);
+  const report = fs.readFileSync(judged.report_path, 'utf8');
+  assert.match(report, /交互与无障碍/);
+  assert.match(report, /需要你决定/);
+  assert.doesNotMatch(report, /Top Benchmarks|Near-Pass|Profile/);
   const archived = await finish({ ...base, action: 'archive' });
   assert.equal(archived.next_action, 'stop');
 });

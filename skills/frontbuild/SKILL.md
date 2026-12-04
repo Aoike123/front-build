@@ -8,7 +8,7 @@ description: >-
 
 # frontbuild — Natural-Language Frontend Craft × Dual-Layer MCP Pipeline
 
-Single-entry skill. Converse and write user-facing proposals/reports in the **user's language**.
+Converse in the user's language and pass its BCP-47 tag as `locale` to every `frontbuild_session(start)` call. Fixed report labels and templates use `zh-CN` for Chinese locales and `en` for all others. Reviewer free text follows the requested `locale`, which reviewer packets carry in `output_language`. Include the same field when dispatching fix-worker assignments.
 Translate the user's natural-language intent directly into the 6 MCP pipeline tools (`frontbuild_session`, `frontbuild_anchor`, `frontbuild_capture`, `frontbuild_judge`, `frontbuild_fix_gate`, `frontbuild_finish`).
 
 ## Core Execution Principles
@@ -69,8 +69,8 @@ Build only the probes needed by enabled dimensions:
 2. **Capture & Anonymize (`frontbuild_capture`)**:
    - Handles Round `r >= 2` dynamic pruning, executes dual-lane fixtures, checks PNG sanity, diffs against prior round, carries forward clean unchanged screens, and returns **self-contained Beat 1 `tasks[]`**.
 3. **Concurrent Audit Dispatch (`frontbuild_judge`)**:
-   - Every `tasks[]` item returned by `frontbuild_capture` or `frontbuild_judge` carries its own `role_path`, `rubric_paths`, `schema`, and `payload`. Launch all `tasks[]` in the same step concurrently in a single turn (up to 4–6 parallel read-only subagents), passing each subagent strictly its own packet.
-   - Submit Beat 1 JSON outputs to `frontbuild_judge(step: "beat1")`. Specialist runs (`lifecycle` / `motion` / `usability` only) complete scoring and report generation directly in this step; runs with `"visual"` continue to parallel source-trace (`step: "trace"`) and parallel multimodal visual slices (`step: "finalize"`) to produce `scorecard`, `frontbuild-r<n>.md`, and `next_action`.
+   - Every `tasks[]` item returned by `frontbuild_capture` or `frontbuild_judge` carries its own `role_path`, `rubric_paths`, `schema`, `output_language`, and `payload`. Launch all `tasks[]` in the same step concurrently in a single turn (up to 4–6 parallel read-only subagents), passing each subagent strictly its own packet.
+   - Submit Beat 1 JSON outputs to `frontbuild_judge(step: "beat1")`. Specialist runs (`lifecycle` / `motion` / `usability` only) complete scoring and report generation directly in this step; runs with `"visual"` continue to parallel source-trace (`step: "trace"`) and parallel multimodal visual slices (`step: "finalize"`) to produce `scorecard`, the decision report `frontbuild-r<n>.md`, its appendix `frontbuild-r<n>.audit.md`, and `next_action`.
 
 ## Stage 4 · Verification & Clean Archive (`frontbuild_finish`)
 - **Spot-Verify**: Call `frontbuild_finish(action: "spot_verify")` for targeted `--only` re-capture, PNG freshness checks, and Before/After comparison cards.

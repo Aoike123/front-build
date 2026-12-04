@@ -45,6 +45,10 @@ const definitions = {
         description: 'Start, resume or inspect a project session, or import legacy baseline evidence.',
         variants: [
             action('start', {
+                locale: {
+                    type: 'string',
+                    description: 'BCP-47 conversation language used for reviewer free text. Report labels and templates support zh-CN and en: zh locales use zh-CN, and all other locales use English.',
+                },
                 mode: choice('audit', 'polish', 'new', 'resume', 'spot', 'anchor'),
                 panels,
                 auto: bool,

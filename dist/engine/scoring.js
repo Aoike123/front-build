@@ -135,12 +135,18 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
     const visual = index(p1Slices.flatMap((b) => b.screens)), adjustments = index(calibration?.adjustments ?? []);
     const micro = index(p2Traced.flatMap((b) => b.screen_verdicts ?? []));
     const issues = [], blocker_reasons = [];
+    const blockers = [];
+    function block(blocker, reason) {
+        blockers.push(blocker);
+        blocker_reasons.push(reason);
+    }
     const blocked = new Set();
     if (panels.includes('P2')) {
         for (const [id, v] of micro)
             if (v.status === 'blocked')
                 blocked.add(id);
-        blocker_reasons.push(...[...blocked].sort().map((id) => 'P2 blocked: ' + id));
+        for (const subject of [...blocked].sort())
+            block({ code: 'p2_blocked', panel: 'P2', subject }, 'P2 blocked: ' + subject);
         for (const b of p2Traced)
             for (const i of b.traced_defects ?? [])
                 issues.push({ ...i, panel: 'P2' });
@@ -153,8 +159,10 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
             throw new Error('Missing ' + panel + ' evidence');
         const entries = 'flow_results' in result ? result.flow_results : result.probe_results;
         for (const e of entries)
-            if (e.status === 'BLOCKER')
-                blocker_reasons.push(panel + ' BLOCKER: ' + ('flow_id' in e ? e.flow_id : e.probe_id));
+            if (e.status === 'BLOCKER') {
+                const subject = 'flow_id' in e ? e.flow_id : e.probe_id;
+                block({ code: 'panel_blocker', panel, subject }, panel + ' BLOCKER: ' + subject);
+            }
         for (const i of result.issues)
             issues.push({ ...i, panel });
     }
@@ -171,13 +179,21 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
     const product = issues.filter((i) => i.origin === 'product'), fixture = issues.filter((i) => i.origin === 'fixture');
     const unknown = issues.filter((i) => i.origin === 'unknown'), dismissed = issues.filter((i) => i.origin === 'false_positive');
     const countP0 = (list) => list.filter((i) => i.severity === 'P0').length;
-    if (diffReport?.removed_screens?.length)
-        blocker_reasons.push('Removed screens: ' + diffReport.removed_screens.join(', '));
+    if (diffReport?.removed_screens?.length) {
+        const subject = diffReport.removed_screens.join(', ');
+        block({ code: 'removed_screens', subject }, 'Removed screens: ' + subject);
+    }
     const rows = [...screens].map(([sid, screen]) => {
-        if (screen.sanity?.state_ready === false)
-            blocker_reasons.push(sid + ': state_ready is false');
-        if (screen.sanity?.capture_error)
-            blocker_reasons.push(sid + ': capture_error: ' + screen.sanity.capture_error);
+        let flowBlockers = Number(blocked.has(sid));
+        if (screen.sanity?.state_ready === false) {
+            block({ code: 'state_not_ready', subject: sid }, sid + ': state_ready is false');
+            flowBlockers++;
+        }
+        if (screen.sanity?.capture_error) {
+            const detail = screen.sanity.capture_error;
+            block({ code: 'capture_error', subject: sid, detail }, sid + ': capture_error: ' + detail);
+            flowBlockers++;
+        }
         const scores = {};
         if (panels.includes('P1')) {
             const v = visual.get(sid);
@@ -196,6 +212,7 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
             const result = probes[panel], mapped = screen[PROBES[panel][0]] ?? [];
             const entries = 'flow_results' in result ? result.flow_results : result.probe_results;
             const matches = entries.filter((e) => e.mapped_screens.includes(sid) || mapped.includes('flow_id' in e ? e.flow_id : e.probe_id));
+            flowBlockers += matches.filter((e) => e.status === 'BLOCKER').length;
             if (matches.length)
                 scores[panel] = mean(matches.map((e) => e.score));
             else if (mapped.length)
@@ -215,6 +232,7 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
             panel_scores: scores,
             weights,
             composite: round(Math.min(weighted, ceiling)),
+            flow_blocker_count: flowBlockers,
             product_p0: p0,
             product_p1: p1,
             fixture_blockers: blockers(fixture),
@@ -252,6 +270,7 @@ export function computeRoundScore(manifest, enabledPanels, p1Slices = [], p2Trac
         unknown_p0,
         stop_gate: gate,
         blocker_reasons,
+        blockers,
         stop_gate_passed: (gate.mode === 'average' ? avg >= gate.threshold : passes === values.length) &&
             !(product_p0 || fixture_p0 || unknown_p0 || blocker_reasons.length),
         plateau_triggered: recent.length === 3 && recent.slice(1).every((n, i) => round(n - recent[i], 8) < 0.05),

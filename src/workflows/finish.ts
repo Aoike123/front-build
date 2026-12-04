@@ -143,7 +143,7 @@ export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal)
   const results = pairs.map((p) => ({ ...p, diff: diffPngPair(p.before, p.after) }));
   const artifact = input.artifact_dir ? path.resolve(root, input.artifact_dir) : dest;
   const report = childPath(artifact, 'spot-verify.md');
-  writeTextAtomic(report, generateSpotVerifyReport(results, artifact));
+  writeTextAtomic(report, generateSpotVerifyReport(results, artifact, session.locale));
   writeJsonAtomic(childPath(dest, 'pairs.json'), results);
   const receiptFile = childPath(path.dirname(dest), 'verified.json');
   const stateFile = childPath(dir, 'round_state.json');

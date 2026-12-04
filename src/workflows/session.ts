@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveCatalog } from '../engine/i18n.js';
 import {
   childPath,
   canonicalPath,
@@ -79,12 +80,17 @@ export function workRound(state: SessionState, explicit?: number) {
     return state.round_index + 1;
   return state.round_index;
 }
-export function sessionState(input: { project_root: string; change_id?: string }): SessionState {
+function readStoredSession(input: { project_root: string; change_id?: string }): SessionState {
   const home = projectHome(input.project_root);
   const id = input.change_id ?? readJson<{ change_id: string }>(childPath(home, 'active.json')).change_id;
   const state = readJson<SessionState>(childPath(childPath(childPath(home, 'changes'), id), 'session.json'));
   if (state.change_id !== id || path.relative(state.project_root, fs.realpathSync.native(input.project_root)))
     throw new Error('Session identity mismatch');
+  return state;
+}
+export function sessionState(input: { project_root: string; change_id?: string }): SessionState {
+  const state = readStoredSession(input);
+  state.locale ??= 'en';
   return state;
 }
 export const anchorPath = (root: string) =>
@@ -99,9 +105,10 @@ const roles = { P1: 'p1_visual', P2: 'p2_micro', P3: 'p3_lifecycle', P4: 'p4_mot
 export function rubricPaths(panel: Panel) {
   return RUBRICS[panel].map((p) => path.join(skillRoot, 'rubrics', p));
 }
-export function packet(kind: string, panel: Panel, schema: string, payload: object) {
+export function packet(kind: string, panel: Panel, schema: string, locale: string | undefined, payload: object) {
   return {
     kind,
+    output_language: locale ?? 'en',
     role_path: path.join(skillRoot, 'roles', roles[panel] + '.md'),
     rubric_paths: rubricPaths(panel),
     schema: panelSchema(schema),
@@ -121,19 +128,31 @@ export function session(input: FrontbuildSessionInput) {
   const root = fs.realpathSync.native(input.project_root),
     home = projectHome(root);
   if (input.action === 'status' || (input.action === 'start' && input.mode === 'resume')) {
-    const state = sessionState(input);
+    const resume = input.action === 'start';
+    const state = resume ? readStoredSession(input) : sessionState(input);
+    if (resume && state.locale === undefined) {
+      state.locale = input.locale ?? 'en';
+      saveSession(state);
+    }
     if (state.archived_round !== undefined) return { session: state, next_action: 'stop' };
     const checkpoint = childPath(roundDir(state), 'round_state.json');
     const round = fs.existsSync(checkpoint)
-      ? readJson<{ step: string; run_id: string; next_action?: string; pending_tasks?: unknown[] }>(
-          checkpoint,
-        )
+      ? readJson<{
+          step: string;
+          run_id: string;
+          next_action?: string;
+          pending_tasks?: { output_language?: string }[];
+        }>(checkpoint)
       : null;
+    if (resume && round?.pending_tasks?.some((task) => task.output_language === undefined)) {
+      for (const task of round.pending_tasks) task.output_language ??= state.locale;
+      writeJsonAtomic(checkpoint, round);
+    }
     const needsAnchor = state.panels.includes('P1') && !fs.existsSync(anchorPath(root));
     return {
       session: state,
       run_id: round?.run_id,
-      tasks: input.action === 'start' ? round?.pending_tasks : undefined,
+      tasks: resume ? round?.pending_tasks : undefined,
       next_action: round?.next_action ?? round?.step ?? (needsAnchor ? 'anchor' : 'capture'),
     };
   }
@@ -168,10 +187,16 @@ export function session(input: FrontbuildSessionInput) {
     input.fixture_tier ?? tier.recommended_tier,
     normalizeLanes(input.fixture_lanes),
   );
-  const template = (name: string) =>
-    fs.readFileSync(path.join(skillRoot, 'templates', name + '.template.md'), 'utf8');
+  const locale = input.locale ?? 'en';
+  const catalog = resolveCatalog(locale);
+  function template(name: string) {
+    const base = path.join(skillRoot, 'templates', name);
+    const localized = base + '.' + catalog + '.template.md';
+    return fs.readFileSync(catalog !== 'en' && fs.existsSync(localized) ? localized : base + '.template.md', 'utf8');
+  }
   createChange(root, id, template('proposal'), template('spec_delta'), template('tasks'));
   const state: SessionState = {
+    locale,
     project_root: root,
     change_id: id,
     mode,

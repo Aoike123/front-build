@@ -523,7 +523,7 @@ export async function capture(input: FrontbuildCaptureInput, signal?: AbortSigna
     fresh.forEach((s, i) => fs.copyFileSync(s.path, childPath(neutral, 'image-' + (i + 1) + '.png')));
     const tasks = panels.includes('P2')
       ? slices.map((slice) =>
-          packet('p2_blind', 'P2', 'p2_blind_phase1', {
+          packet('p2_blind', 'P2', 'p2_blind_phase1', session.locale, {
             slice_id: slice.slice_id,
             screens: blindScreens(state, slice, true),
           }),
@@ -533,7 +533,7 @@ export async function capture(input: FrontbuildCaptureInput, signal?: AbortSigna
       const report = manifest[reports[p]];
       if (!report) throw new Error('Missing ' + p + ' evidence report');
       tasks.push(
-        packet(p.toLowerCase(), p, probeSchemas[p], {
+        packet(p.toLowerCase(), p, probeSchemas[p], session.locale, {
           evidence: readJson(report),
           screens: manifest.screens,
           images: p === 'P4' ? manifest.filmstrips : p === 'P5' ? manifest.flow_shots : [],

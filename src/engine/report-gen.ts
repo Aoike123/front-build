@@ -3,7 +3,16 @@ import path from 'node:path';
 import { assertUnlinked, childPath, sha256Hex, writeBytesAtomic } from './fs-utils.js';
 import { normalizeWeights } from './scoring.js';
 import { diffPngPair, type DiffReport } from './pixel-diff.js';
-import type { EvidenceManifest, Panel, PruningPlan, Scorecard } from '../workflows/types.js';
+import { metricLabel, resolveCatalog, t, type Catalog, type MessageKey } from './i18n.js';
+import type {
+  EvidenceManifest,
+  Panel,
+  PanelScores,
+  PruningPlan,
+  Scorecard,
+  ScoredIssue,
+  SessionMode,
+} from '../workflows/types.js';
 
 export const RUBRICS: Record<Panel, string[]> = {
   P1: ['visual/craft-floor.md', 'visual/polish.md', 'visual/interface-review.md'],
@@ -16,18 +25,7 @@ export const RUBRICS: Record<Panel, string[]> = {
   P4: ['motion/review-animations.md', 'motion/animation-performance.md'],
   P5: ['usability/critique-rubric.md'],
 };
-const PANEL_LABEL: Record<Panel, string> = {
-  P1: '视觉美学',
-  P2: '细节找茬',
-  P3: '交互与无障碍',
-  P4: '动效流畅度',
-  P5: '任务可用性',
-};
-const SEVERITY_LABEL: Record<'P0' | 'P1' | 'P2', string> = {
-  P0: '阻断级',
-  P1: '主要问题',
-  P2: '细节建议',
-};
+
 const portable = (p: string) => p.split(path.sep).join('/');
 export function copyImages(imagePaths: Iterable<string>, dest: string): Record<string, string> {
   dest = assertUnlinked(dest);
@@ -76,27 +74,32 @@ export function collectRubricInventory(skillRoot: string, enabledPanels: Iterabl
     ]),
   );
 }
-function cell(value: unknown) {
+function display(catalog: Catalog, value: unknown): string {
   if (value == null) return '—';
-  return (typeof value === 'object' ? JSON.stringify(value) : String(value))
+  if (typeof value === 'boolean') return t(catalog, value ? 'yes' : 'no');
+  if (Array.isArray(value)) return value.map((v) => display(catalog, v)).join(', ') || '—';
+  if (typeof value === 'object')
+    return Object.entries(value)
+      .map(([k, v]) => metricLabel(catalog, k) + ' · ' + display(catalog, v))
+      .join(', ');
+  return String(value);
+}
+function cell(catalog: Catalog, value: unknown) {
+  return display(catalog, value)
     .replaceAll('|', '\\|')
     .replace(/[\r\n]+/g, ' ');
 }
-function table(headers: string[], rows: unknown[][]) {
+function table(catalog: Catalog, headers: string[], rows: unknown[][]) {
   return [headers, headers.map(() => '---'), ...rows]
-    .map((row) => '| ' + row.map(cell).join(' | ') + ' |')
+    .map((row) => '| ' + row.map((v) => cell(catalog, v)).join(' | ') + ' |')
     .join('\n');
 }
-function carousel(cards: [string, string][], paths: Record<string, string>) {
-  if (!cards.length) return '无对应证据';
-  const slides = cards.map(
-    ([label, p]) =>
-      '![' +
-      cell(label).replaceAll(']', '\\]') +
-      '](<' +
-      paths[p].replaceAll('<', '%3C').replaceAll('>', '%3E') +
-      '>)',
-  );
+function carousel(catalog: Catalog, cards: [string, string][], paths: Record<string, string>) {
+  if (!cards.length) return t(catalog, 'noEvidence');
+  const slides = cards.map(([label, p]) => {
+    const url = paths[p].replaceAll('<', '%3C').replaceAll('>', '%3E');
+    return '![' + cell(catalog, label).replaceAll(']', '\\]') + '](<' + url + '>)';
+  });
   return '```carousel\n' + slides.join('\n<!-- slide -->\n') + '\n```';
 }
 function imagePaths(images: string[], artifactDir: string | null | undefined, label: string) {
@@ -104,27 +107,232 @@ function imagePaths(images: string[], artifactDir: string | null | undefined, la
     ? stageImagesToArtifact(images, artifactDir, label)
     : Object.fromEntries(images.map((p) => [p, portable(fs.realpathSync.native(p))]));
 }
-interface ReportContract extends Record<string, unknown> {
-  round_index?: number;
-  max_rounds?: number;
+interface ReportContract {
+  locale?: string;
+  round_index: number;
+  max_rounds: number;
+  next_action: 'spot_verify' | 'archive' | 'fix_and_continue' | 'stop';
+  mode: SessionMode;
+  auto: boolean;
   style_anchor_summary?: string;
 }
+
+export function nextRoundAction(
+  card: Scorecard,
+  mode: SessionMode,
+  auto: boolean,
+  round: number,
+  max: number,
+): ReportContract['next_action'] {
+  if (mode === 'audit') return 'stop';
+  if (card.stop_gate_passed) return auto ? 'archive' : 'spot_verify';
+  return card.plateau_triggered || round >= max ? 'stop' : 'fix_and_continue';
+}
+
+function decision(
+  catalog: Catalog,
+  contract: ReportContract,
+  plateau: boolean,
+  count: number,
+  blocked: boolean,
+) {
+  const tr = t.bind(null, catalog);
+  function choices(action: MessageKey, consequence: MessageKey, alternatives: MessageKey[] = []) {
+    const first =
+      '**' +
+      tr(action) +
+      '** ' +
+      tr(consequence, {
+        count,
+        next: contract.round_index + 1,
+        max: contract.max_rounds,
+      });
+    return [
+      first,
+      ...alternatives.map((key) => {
+        const condition =
+          blocked && (key === 'approveAnyway' || key === 'accept') ? ' ' + tr('archiveCondition') : '';
+        return '- ' + tr(key) + condition;
+      }),
+    ].join('\n\n');
+  }
+  switch (contract.next_action) {
+    case 'spot_verify':
+      return choices('verifyFirst', 'verifyConsequence', ['archiveDirectly', 'reject']);
+    case 'archive':
+      return choices('autoArchive', 'autoConsequence');
+    case 'fix_and_continue':
+      return choices('continue', 'continueConsequence', ['approveAnyway', 'recapture']);
+    case 'stop':
+      if (contract.mode === 'audit')
+        return choices('auditOnly', 'auditConsequence', ['startPolish', 'endAudit']);
+      if (plateau) return choices('reviewScope', 'scopeConsequence', ['accept']);
+      return choices('roundLimit', 'roundLimitConsequence', ['extend', 'accept']);
+  }
+}
+
+function groupIssues(issues: ScoredIssue[]) {
+  const groups = new Map<string, ScoredIssue[]>();
+  for (const issue of issues) {
+    const key = JSON.stringify([issue.panel, issue.severity, issue.rule_tag, issue.summary]);
+    const group = groups.get(key) ?? [];
+    group.push(issue);
+    groups.set(key, group);
+  }
+  return [...groups.values()]
+    .map((group) => ({
+      ...group[0],
+      origins: [...new Set(group.map((i) => i.origin).filter((o) => o !== 'false_positive'))],
+      screen_ids: [...new Set(group.flatMap((i) => i.screen_ids))].sort(),
+      file_line: [...new Set(group.map((i) => i.file_line).filter(Boolean))].join(', '),
+      fix_hint: [...new Set(group.map((i) => i.fix_hint).filter(Boolean))].join(' · '),
+    }))
+    .sort((a, b) => a.severity.localeCompare(b.severity) || b.screen_ids.length - a.screen_ids.length);
+}
+
+export function generateAuditReport(
+  card: Scorecard,
+  contract: ReportContract,
+  skillRoot: string,
+  diff: Partial<DiffReport>,
+  pruning?: PruningPlan | null,
+) {
+  const catalog = resolveCatalog(contract.locale);
+  const tr = t.bind(null, catalog);
+  const grid = (headers: MessageKey[], rows: unknown[][]) =>
+    table(
+      catalog,
+      headers.map((k) => tr(k)),
+      rows,
+    );
+  const panels = card.enabled_panels;
+  const weights = (values: PanelScores) =>
+    panels
+      .filter((p) => values[p] !== undefined)
+      .map((p) => tr(p) + ' ' + Number((values[p]! * 100).toFixed(2)) + '%')
+      .join(' · ');
+  const inventory = collectRubricInventory(skillRoot, panels);
+  const sections = [
+    '# ' + tr('auditTitle', { n: contract.round_index }),
+    '## ' + tr('reference'),
+    grid(
+      ['setting', 'value'],
+      [
+        [tr('locale'), contract.locale ?? 'en'],
+        [tr('mode'), contract.mode],
+        [tr('auto'), contract.auto],
+        [tr('round_index'), contract.round_index],
+        [tr('max_rounds'), contract.max_rounds],
+        [tr('nextAction'), contract.next_action],
+        [tr('gate'), tr(card.stop_gate.mode) + ' ≥ ' + card.stop_gate.threshold.toFixed(2)],
+        [tr('average'), card.global_average],
+        [tr('median'), card.median],
+        [tr('delta'), card.delta],
+      ],
+    ),
+    '### ' + tr('anchor'),
+    contract.style_anchor_summary?.replace(/^/gm, '> ') || tr('noAnchor'),
+    '### ' + tr('rubrics'),
+    grid(
+      ['panel', 'rubricFile', 'lines'],
+      panels.flatMap((p) => inventory[p].map((f) => [tr(p), f.path, f.line_count])),
+    ),
+    tr('bands'),
+    grid(
+      ['profile', 'weights'],
+      (['A', 'B'] as const).map((p) => [p, weights(normalizeWeights(panels, p))]),
+    ),
+    '## ' + tr('matrix'),
+    grid(
+      [
+        'screen', 'shell', 'theme', 'viewport', ...panels, 'weights', 'composite',
+        'productP0', 'productP1', 'captureAndUnattributedBlockers',
+      ],
+      card.screens.map((r) => [
+        r.screen_id,
+        r.shell,
+        r.theme,
+        r.viewport,
+        ...panels.map((p) => r.panel_scores[p]),
+        weights(r.weights),
+        r.composite,
+        r.product_p0,
+        r.product_p1,
+        r.fixture_blockers + r.unknown_blockers,
+      ]),
+    ),
+    '## ' + tr('parity'),
+    grid(
+      ['setting', 'group', 'value'],
+      [
+        ...Object.entries(card.per_shell).map(([k, v]) => [tr('shell'), k, v]),
+        ...Object.entries(card.per_theme).map(([k, v]) => [tr('theme'), k, v]),
+        [tr('parity_delta'), null, card.parity_delta],
+        [tr('parity_warning'), null, card.parity_warning],
+      ],
+    ),
+    '## ' + tr('dismissed'),
+    grid(
+      ['severity', 'screen', 'original', 'location', 'withdrawal'],
+      (card.false_positive_issues ?? []).map((i) => [
+        tr(`severity${i.severity}`),
+        i.screen_ids,
+        i.summary,
+        i.file_line,
+        i.fix_hint,
+      ]),
+    ),
+    '## ' + tr('pruning'),
+    grid(
+      ['setting', 'value'],
+      [...Object.entries(pruning ?? {}), ...Object.entries(diff).filter(([k]) => k !== 'screens')].map(
+        ([k, v]) => [metricLabel(catalog, k), v],
+      ),
+    ),
+  ];
+  if (diff.screens && Object.keys(diff.screens).length) {
+    sections.push(
+      grid(
+        ['screen', 'changed_ratio', 'mean_abs_delta', 'same_dimensions', 'prev_size', 'curr_size'],
+        Object.entries(diff.screens).map(([id, v]) => [
+          id,
+          v.changed_ratio,
+          v.mean_abs_delta,
+          v.same_dimensions,
+          v.prev_size,
+          v.curr_size,
+        ]),
+      ),
+    );
+  }
+  return sections.join('\n\n') + '\n';
+}
+
 export function generateRoundReport(
   card: Scorecard,
   manifest: EvidenceManifest,
-  contract: ReportContract,
-  skillRoot: string,
+  options: Partial<ReportContract>,
+  _skillRoot: string,
   artifactDir?: string | null,
   diff: Partial<DiffReport> | null = {},
-  pruning?: PruningPlan | null,
+  _pruning?: PruningPlan | null,
   history: { round_index?: number; global_average: number }[] | null = [],
-): string {
-  diff ??= {};
-  history ??= [];
-  const panels = card.enabled_panels,
-    n = contract.round_index ?? history.length + 1;
+  roundDir?: string,
+) {
+  const catalog = resolveCatalog(options.locale);
+  const tr = t.bind(null, catalog);
+  const n = options.round_index ?? (history?.length ?? 0) + 1;
+  const { mode = 'polish', auto = false, max_rounds = 3 } = options;
+  const contract = {
+    ...options,
+    mode,
+    auto,
+    max_rounds,
+    round_index: n,
+    next_action: options.next_action ?? nextRoundAction(card, mode, auto, n, max_rounds),
+  };
   const rows = [...card.screens].sort(
-    (a, b) => b.composite - a.composite || (a.screen_id < b.screen_id ? -1 : 1),
+    (a, b) => b.composite - a.composite || a.screen_id.localeCompare(b.screen_id),
   );
   const evidence = new Map(manifest.screens.map((s) => [s.screen_id, s.path]));
   const paths = imagePaths(
@@ -132,205 +340,229 @@ export function generateRoundReport(
     artifactDir,
     'r' + n,
   );
-  const inventory = collectRubricInventory(skillRoot, panels);
+  function shot(id: string, label = id): [string, string] {
+    const p = evidence.get(id);
+    if (!p) throw new Error('Missing report evidence for ' + id);
+    return [label, p];
+  }
+
+  if (artifactDir && roundDir && !path.relative(artifactDir, roundDir)) {
+    for (const p of Object.keys(paths)) paths[p] = portable(path.relative(artifactDir, paths[p]));
+  }
+
+  const blockers =
+    card.blockers?.map((b) =>
+      tr(b.code, {
+        panel: b.panel ? tr(b.panel) : '',
+        subject: b.subject,
+        detail: b.detail ?? '',
+      }),
+    ) ??
+    card.blocker_reasons ??
+    [];
+  const findings = [...(card.product_issues ?? []), ...(card.unattributed_issues ?? [])];
+  const issues = groupIssues(findings);
+  const fixture = groupIssues(card.fixture_issues ?? []);
+  const criticalScreens = new Set(
+    [...findings, ...(card.fixture_issues ?? [])]
+      .filter((i) => i.severity === 'P0')
+      .flatMap((i) => i.screen_ids),
+  );
+  const all = [...issues, ...fixture];
+  const major = all.filter((i) => i.severity !== 'P2');
+  const count = blockers.length + major.length;
+  const blocked = Boolean(blockers.length || card.product_p0 || card.fixture_p0 || card.unknown_p0);
+  const screenStates = rows.map((r) => {
+    const affected = major.filter((i) => i.screen_ids.includes(r.screen_id));
+    const flows =
+      r.flow_blocker_count ??
+      Number(r.sanity?.state_ready === false) + Number(Boolean(r.sanity?.capture_error));
+    const isBlocked = flows > 0 || criticalScreens.has(r.screen_id);
+    const status = isBlocked
+      ? 'screenBlocked'
+      : affected.length || r.composite < card.stop_gate.threshold
+        ? 'screenWork'
+        : 'screenPass';
+    return { row: r, status, count: affected.length + flows } as const;
+  });
+  const verdict = tr(blocked ? 'blocked' : card.stop_gate_passed ? 'passed' : 'notPassed');
+  const alert = blocked ? 'CAUTION' : card.stop_gate_passed ? 'TIP' : 'WARNING';
   const sections = [
-    '## 一、评审参考基准（Reference）',
-    'R' +
-      n +
-      ' / ' +
-      (contract.max_rounds ?? '∞') +
-      ' · ' +
-      panels.map((p) => PANEL_LABEL[p]).join(', ') +
-      ' · ' +
-      card.stop_gate.mode +
-      ' ≥ ' +
-      card.stop_gate.threshold.toFixed(2),
-    table(['契约', '约定'], Object.entries(contract)),
-    '风格锚点 · ' + (contract.style_anchor_summary ?? '未提供摘要'),
+    '# ' + tr('roundTitle', { n, verdict }),
+    '> [!' +
+      alert +
+      ']\n> ' +
+      tr('summary', {
+        average: card.global_average.toFixed(2),
+        threshold: card.stop_gate.threshold.toFixed(2),
+        count,
+        passing: card.pass_count,
+        total: rows.length,
+        panels: card.enabled_panels.map((p) => tr(p)).join(' · '),
+      }),
+    '## ' + tr('decision'),
+    decision(catalog, contract, card.plateau_triggered, count, blocked),
+    '## ' + tr('mustFix'),
+  ];
+  if (blockers.length)
+    sections.push('### ' + tr('flowBlockers'), blockers.map((s) => '- ' + cell(catalog, s)).join('\n'));
+  let number = 0;
+  function issueCards(list: typeof issues, heading = '### ') {
+    for (const i of list) {
+      sections.push(
+        heading + ++number + '. ' + cell(catalog, i.summary),
+        [
+          '- ' +
+            [
+              tr(`severity${i.severity}`),
+              tr(i.panel),
+              i.origins.map((o) => tr(o)).join(', '),
+              tr('affected', { count: i.screen_ids.length }) + ' · ' + display(catalog, i.screen_ids),
+            ].join(' · '),
+          '- ' + tr('location') + ' · ' + (i.file_line || tr('notLocated')),
+          '- ' + tr('suggestion') + ' · ' + (i.fix_hint || tr('reviewArea')),
+        ].join('\n'),
+      );
+      if (i.screen_ids.length)
+        sections.push(
+          carousel(
+            catalog,
+            i.screen_ids.slice(0, 3).map((id) => shot(id)),
+            paths,
+          ),
+        );
+    }
+  }
+  issueCards(issues.filter((i) => i.severity !== 'P2'));
+  const fixtureMajor = fixture.filter((i) => i.severity !== 'P2');
+  if (fixtureMajor.length) {
+    sections.push('### ' + tr('fixture'));
+    issueCards(fixtureMajor, '#### ');
+  }
+  if (!count) sections.push(tr('none'));
+  sections.push('## ' + tr('detailSuggestions'));
+  function detailList(items: typeof issues) {
+    return items
+      .filter((i) => i.severity === 'P2')
+      .map(
+        (i) =>
+          '- ' +
+          [tr(i.panel), ...i.origins.map((o) => tr(o)), i.screen_ids.join(', '), i.summary, i.fix_hint]
+            .filter(Boolean)
+            .map((v) => cell(catalog, v))
+            .join(' · '),
+      )
+      .join('\n');
+  }
+  const details = detailList(issues);
+  const fixtureDetails = detailList(fixture);
+  if (details) sections.push(details);
+  if (fixtureDetails) sections.push('### ' + tr('fixture'), fixtureDetails);
+  if (!details && !fixtureDetails) sections.push(tr('none'));
+  sections.push(
+    '## ' + tr('screenStatus'),
     table(
-      ['维度', '标尺文件', '行数'],
-      panels.flatMap((p) => inventory[p].map((f) => [PANEL_LABEL[p], f.path, f.line_count])),
-    ),
-    '评分区间 · 9.5+ 商用品质 / 8.8–9.4 局部待修 / ≤8.6 结构性缺陷',
-    table(
-      ['Profile', '归一化权重'],
-      (['A', 'B'] as const).map((profile) => [
-        profile,
-        Object.fromEntries(
-          Object.entries(normalizeWeights(panels, profile)).map(([p, w]) => [
-            PANEL_LABEL[p as Panel] ?? p,
-            w,
-          ]),
-        ),
+      catalog,
+      [tr('screen'), tr('composite'), tr('status'), tr('count')],
+      screenStates.map(({ row, status, count }) => [
+        row.screen_id + '<br>' + [row.shell, row.theme, row.viewport].join(' · '),
+        row.composite.toFixed(2),
+        tr(status),
+        count,
       ]),
     ),
-    '## 二、本轮量化评分与实机对照（Scoring + Real Evidence）',
-    table(
-      ['均分', '中位数', '达标屏', '产品阻断', '夹具阻断', '待归属阻断', 'Δ', '停线'],
-      [
-        [
-          card.global_average,
-          card.median,
-          card.pass_count + '/' + rows.length,
-          card.product_p0,
-          card.fixture_p0,
-          card.unknown_p0,
-          card.delta,
-          card.stop_gate_passed,
-        ],
-      ],
-    ),
-    table(
-      ['维度', '组别', '结果'],
-      [
-        ...Object.entries(card.per_shell).map(([k, v]) => ['Shell', k, v]),
-        ...Object.entries(card.per_theme).map(([k, v]) => ['Theme', k, v]),
-        ['Dark − Light', 'Δ', card.parity_delta],
-        ['Parity', '偏差告警', card.parity_warning],
-      ],
-    ),
-  ];
-  if (card.blocker_reasons?.length)
-    sections.push(
-      table(
-        ['阻断原因'],
-        card.blocker_reasons.map((reason) => [reason]),
-      ),
-    );
+    '## ' + tr('trend'),
+  );
+  const points = [...(history ?? []), { round_index: n, global_average: card.global_average }];
+  sections.push(
+    points.length === 1
+      ? tr('firstRound')
+      : [
+          '```mermaid',
+          'xychart-beta',
+          '    x-axis [' + points.map((p, i) => 'R' + (p.round_index ?? i + 1)).join(', ') + ']',
+          '    y-axis "' + tr('average') + '" 0 --> 10',
+          '    line [' + points.map((p) => p.global_average).join(', ') + ']',
+          '```',
+        ].join('\n'),
+  );
+
+  sections.push('## ' + tr('evidence'));
   const viewports = new Map<string, Set<string>>();
   for (const row of rows) {
     if (!viewports.has(row.domain)) viewports.set(row.domain, new Set());
     viewports.get(row.domain)!.add(row.viewport);
   }
-  const groups: [string, typeof rows][] = [
-    ['Top Benchmarks', rows.filter((r) => r.composite >= 9.5).slice(0, 3)],
-    ['Near-Pass', rows.filter((r) => r.composite >= 8.8 && r.composite < 9.5).slice(0, 3)],
+  const threshold = card.stop_gate.threshold;
+  const best = screenStates.filter((s) => s.status === 'screenPass').slice(0, 3).map((s) => s.row);
+  const groups: [MessageKey, typeof rows][] = [
+    ['best', best],
+    ['near', rows.filter((r) => r.composite >= threshold - 0.7 && r.composite < threshold).slice(0, 3)],
     [
-      'Key Modified & Multi-Viewport',
+      'changed',
       rows.filter(
-        (r) => (diff.screens?.[r.screen_id]?.changed_ratio ?? 0) > 0 || viewports.get(r.domain)!.size > 1,
+        (r) => (diff?.screens?.[r.screen_id]?.changed_ratio ?? 0) > 0 || viewports.get(r.domain)!.size > 1,
       ),
     ],
     [
-      '低分与阻断证据',
-      rows.filter((r, i) => i >= rows.length - 3 || r.product_p0 || r.fixture_blockers || r.unknown_blockers),
+      'lowest',
+      screenStates
+        .filter((s, i) => s.status === 'screenBlocked' || (i >= rows.length - 3 && !best.includes(s.row)))
+        .map((s) => s.row),
     ],
   ];
-  for (const [name, group] of groups)
+  for (const [title, group] of groups) {
+    if (!group.length) continue;
     sections.push(
-      '### ' + name,
+      '### ' + tr(title),
       carousel(
-        group.map((r) => {
-          const p = evidence.get(r.screen_id);
-          if (!p) throw new Error('Missing report evidence for ' + r.screen_id);
-          return [r.screen_id + ' · ' + r.composite.toFixed(2), p];
-        }),
+        catalog,
+        group.map((r) => shot(r.screen_id, r.screen_id + ' · ' + r.composite.toFixed(2))),
         paths,
       ),
     );
-  for (const [k, title] of [
-    ['filmstrips', '动效帧序列'],
-    ['flow_shots', '任务流截图'],
-  ] as const) {
+  }
+  for (const k of ['filmstrips', 'flow_shots'] as const) {
     if (manifest[k]?.length)
       sections.push(
-        '### ' + title,
+        '### ' + tr(k),
         carousel(
+          catalog,
           manifest[k].map((p) => [path.parse(p).name, p]),
           paths,
         ),
       );
   }
-  sections.push(
-    table(
-      ['屏幕', 'Shell', '主题', '视口', ...panels.map((p) => PANEL_LABEL[p]), '权重', '综合分', '阻断项', '主要项'],
-      rows.map((r) => [
-        r.screen_id,
-        r.shell,
-        r.theme,
-        r.viewport,
-        ...panels.map((p) => r.panel_scores[p]),
-        Object.fromEntries(
-          Object.entries(r.weights).map(([p, w]) => [PANEL_LABEL[p as Panel] ?? p, w]),
-        ),
-        r.composite,
-        r.product_p0,
-        r.product_p1,
-      ]),
-    ),
-    '## 三、下一轮可执行迭代路径（Iteration Path）',
-    [
-      ...history.map((h, i) => 'R' + (h.round_index ?? i + 1) + ' ' + h.global_average.toFixed(2)),
-      'R' + n + ' ' + card.global_average.toFixed(2),
-    ].join(' → '),
-  );
-  for (const severity of ['P0', 'P1', 'P2'] as const) {
-    const issues = (
-      [
-        ['Product', card.product_issues],
-        ['Fixture', card.fixture_issues],
-        ['Unknown', card.unattributed_issues],
-      ] as const
-    ).flatMap(([kind, list]) =>
-      (list ?? [])
-        .filter((i) => i.severity === severity)
-        .map((i) => [
-          '[' + kind + ']',
-          i.screen_ids.join(', '),
-          i.summary,
-          i.file_line || '待追踪',
-          i.fix_hint || '复核该区域',
-        ]),
-    );
-    sections.push(
-      '### ' + SEVERITY_LABEL[severity],
-      issues.length ? table(['归属', '屏幕', '问题', 'file:line', '行动'], issues) : '无',
-    );
-  }
-  if (card.false_positive_issues?.length)
-    sections.push(
-      '### Dismissed False Positives（已核实误判 · 不计入扣分与停线）',
-      table(
-        ['原级别', '屏幕', '原误判描述', '源码依据 (file:line)', '撤回说明'],
-        card.false_positive_issues.map((i) => [
-          SEVERITY_LABEL[i.severity],
-          i.screen_ids.join(', '),
-          i.summary,
-          i.file_line,
-          i.fix_hint,
-        ]),
-      ),
-    );
-  sections.push(
-    table(
-      ['Smart pruning / 像素差异', '结果'],
-      [...Object.entries(pruning ?? {}), ...Object.entries(diff).filter(([k]) => k !== 'screens')],
-    ),
-  );
-  if (card.plateau_triggered)
-    sections.push('**平台期告警（Plateau）** 连续两轮增幅低于 0.05，请复核后续范围。');
-  sections.push('请抽检实机证据，选择通过（Check）、退回（Reject）或指定屏幕定点复拍（Spot-Verify）。');
+  if (card.plateau_triggered) sections.push(tr('plateau'));
+  const auditName = 'frontbuild-r' + n + '.audit.md';
+  sections.push('[' + auditName + '](./' + auditName + ')');
   return sections.join('\n\n') + '\n';
 }
+
 export function generateSpotVerifyReport(
   pairs: { screen_id: string; before: string; after: string; diff?: { changed_ratio: number } }[],
   artifactDir?: string | null,
-  title = 'Spot-Verify 定点复拍对比证据',
+  locale?: string,
 ) {
+  const catalog = resolveCatalog(locale);
   const paths = imagePaths(
     pairs.flatMap((p) => [p.before, p.after]),
     artifactDir,
     'spot-verify',
   );
-  const sections = ['# ' + title];
+  const sections = ['# ' + t(catalog, 'spotTitle')];
   for (const p of pairs) {
     const diff = p.diff ?? diffPngPair(p.before, p.after);
     sections.push(
-      '### ' + p.screen_id + ' · 像素变化 ' + (diff.changed_ratio * 100).toFixed(4) + '%',
+      '### ' +
+        p.screen_id +
+        ' · ' +
+        t(catalog, 'pixelChange', { percent: (diff.changed_ratio * 100).toFixed(4) }),
       carousel(
+        catalog,
         [
-          ['Before', p.before],
-          ['After', p.after],
+          [t(catalog, 'before'), p.before],
+          [t(catalog, 'after'), p.after],
         ],
         paths,
       ),

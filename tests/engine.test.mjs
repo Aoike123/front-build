@@ -46,7 +46,7 @@ import {
   sha256Hex,
   runCommand,
 } from '../dist/engine/fs-utils.js';
-import { copyImages } from '../dist/engine/report-gen.js';
+import { copyImages, generateRoundReport } from '../dist/engine/report-gen.js';
 
 const temp = (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'fb-engine-')));
@@ -198,6 +198,28 @@ const screen = (id, theme = 'dark') => ({
   viewport: '7x5',
 });
 const manifest = (screens) => ({ tier: 'tier2', schema_version: '2.0', generated_at: 'now', screens });
+test('report separates matching findings by severity and uses the scorecard pass count', (t) => {
+  const image = path.join(temp(t), 'screen.png');
+  fs.writeFileSync(image, pixels().bytes);
+  const screens = ['A', 'B'].map((id) => ({ ...screen(id), path: image }));
+  const evidence = manifest(screens);
+  const finding = { origin: 'unknown', summary: 'Text is clipped', rule_tag: 'clipping' };
+  const card = computeRoundScore(evidence, ['P2'], [], [{
+    screen_verdicts: screens.map((s) => ({ screen_id: s.screen_id, micro_score: 10, status: 'pass' })),
+    traced_defects: [
+      { ...finding, severity: 'P0', screen_ids: ['A'] },
+      { ...finding, severity: 'P2', screen_ids: ['B'] },
+    ],
+  }]);
+  const report = generateRoundReport(card, evidence, {}, 'skills/frontbuild');
+  assert.equal(card.pass_count, 2);
+  assert.match(report, /^> [^\n]*Passing screens 2\/2/m);
+  assert.match(report, /### 1\. Text is clipped\s+- P0 · Critical[^\n]*Affected screens \(1\) · A$/m);
+  assert.match(report, /## P2 detail suggestions\s+- Detail review · Unattributed · B · Text is clipped$/m);
+  assert.match(report, /\| A<br>[^\n]+❌ Blocked \| 1 \|/);
+  assert.match(report, /\| B<br>[^\n]+✅ Pass \| 0 \|/);
+});
+
 test('weights, slices, caps, attribution, calibration, parity, plateau and evidence gates', () => {
   for (const profile of ['A', 'B'])
     for (let mask = 1; mask < 32; mask++) {
@@ -236,6 +258,7 @@ test('weights, slices, caps, attribution, calibration, parity, plateau and evide
   card = calculate();
   assert.ok(card.screens[0].composite <= 7.9 && card.global_average <= 8.49);
   assert.match(card.blocker_reasons.join(), /P2 blocked/);
+  assert.equal(card.blockers[0].code, 'p2_blocked');
   p2[0].screen_verdicts[0].status = 'pass';
   visual[0].screens[0].cap_triggered = false;
   for (const severity of ['P0', 'P1']) {
