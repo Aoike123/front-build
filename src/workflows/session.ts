@@ -17,7 +17,35 @@ import {
 import { normalizeWeights } from '../engine/scoring.js';
 import { inlineSchema, validateSchema, type JsonSchema } from '../engine/schema-validator.js';
 import { RUBRICS } from '../engine/report-gen.js';
-import type { SessionState, FrontbuildSessionInput, Panel } from './types.js';
+import type { SessionState, FrontbuildSessionInput, Panel, PanelInput, FixtureLanes } from './types.js';
+
+const PANEL_ALIAS: Record<PanelInput, Panel> = {
+  P1: 'P1',
+  P2: 'P2',
+  P3: 'P3',
+  P4: 'P4',
+  P5: 'P5',
+  visual: 'P1',
+  micro: 'P2',
+  lifecycle: 'P3',
+  motion: 'P4',
+  usability: 'P5',
+};
+export function normalizePanels(raw?: PanelInput[]): Panel[] {
+  if (!raw?.length) return ['P1', 'P2'];
+  return [...new Set(raw.map((p) => PANEL_ALIAS[p]))];
+}
+function normalizeLanes(lanes?: FixtureLanes): FixtureLanes | undefined {
+  if (!lanes) return undefined;
+  const mapEntry = (entry: FixtureLanes['parallel'][number]) =>
+    typeof entry === 'object' && !Array.isArray(entry) && entry.panels
+      ? { ...entry, panels: normalizePanels(entry.panels) }
+      : entry;
+  return {
+    parallel: lanes.parallel.map(mapEntry),
+    serial: lanes.serial.map(mapEntry),
+  };
+}
 
 export const projectHome = (root: string) => childPath(fs.realpathSync.native(root), '.frontbuild');
 export function inProject(root: string, value: string) {
@@ -124,7 +152,7 @@ export function session(input: FrontbuildSessionInput) {
   const target = childPath(childPath(home, 'changes'), id);
   if (fs.existsSync(target)) throw new Error('Change already exists. Resume it with mode=resume.');
   const tier = detectProjectTier(root),
-    panels = input.panels ?? ['P1', 'P2'];
+    panels = normalizePanels(input.panels);
   normalizeWeights(panels);
   const gate = input.stop_gate ?? { mode: 'average', threshold: 9.5 };
   if (!['average', 'per_screen'].includes(gate.mode) || !(gate.threshold >= 0 && gate.threshold <= 10))
@@ -138,7 +166,7 @@ export function session(input: FrontbuildSessionInput) {
     input.redlines,
     undefined,
     input.fixture_tier ?? tier.recommended_tier,
-    input.fixture_lanes,
+    normalizeLanes(input.fixture_lanes),
   );
   const template = (name: string) =>
     fs.readFileSync(path.join(skillRoot, 'templates', name + '.template.md'), 'utf8');

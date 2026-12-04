@@ -14,6 +14,18 @@ export const RUBRICS = {
     P4: ['motion/review-animations.md', 'motion/animation-performance.md'],
     P5: ['usability/critique-rubric.md'],
 };
+const PANEL_LABEL = {
+    P1: '视觉美学',
+    P2: '细节找茬',
+    P3: '交互与无障碍',
+    P4: '动效流畅度',
+    P5: '任务可用性',
+};
+const SEVERITY_LABEL = {
+    P0: '阻断级',
+    P1: '主要问题',
+    P2: '细节建议',
+};
 const portable = (p) => p.split(path.sep).join('/');
 export function copyImages(imagePaths, dest) {
     dest = assertUnlinked(dest);
@@ -107,18 +119,24 @@ export function generateRoundReport(card, manifest, contract, skillRoot, artifac
             ' / ' +
             (contract.max_rounds ?? '∞') +
             ' · ' +
-            panels.join(', ') +
+            panels.map((p) => PANEL_LABEL[p]).join(', ') +
             ' · ' +
             card.stop_gate.mode +
             ' ≥ ' +
             card.stop_gate.threshold.toFixed(2),
         table(['契约', '约定'], Object.entries(contract)),
         '风格锚点 · ' + (contract.style_anchor_summary ?? '未提供摘要'),
-        table(['Panel', 'Rubric file', 'Lines'], panels.flatMap((p) => inventory[p].map((f) => [p, f.path, f.line_count]))),
+        table(['维度', '标尺文件', '行数'], panels.flatMap((p) => inventory[p].map((f) => [PANEL_LABEL[p], f.path, f.line_count]))),
         '评分区间 · 9.5+ 商用品质 / 8.8–9.4 局部待修 / ≤8.6 结构性缺陷',
-        table(['Profile', '归一化权重'], ['A', 'B'].map((p) => [p, normalizeWeights(panels, p)])),
+        table(['Profile', '归一化权重'], ['A', 'B'].map((profile) => [
+            profile,
+            Object.fromEntries(Object.entries(normalizeWeights(panels, profile)).map(([p, w]) => [
+                PANEL_LABEL[p] ?? p,
+                w,
+            ])),
+        ])),
         '## 二、本轮量化评分与实机对照（Scoring + Real Evidence）',
-        table(['均分', '中位数', '达标屏', '产品 P0', '夹具 P0', '待归属 P0', 'Δ', '停线'], [
+        table(['均分', '中位数', '达标屏', '产品阻断', '夹具阻断', '待归属阻断', 'Δ', '停线'], [
             [
                 card.global_average,
                 card.median,
@@ -153,7 +171,7 @@ export function generateRoundReport(card, manifest, contract, skillRoot, artifac
             rows.filter((r) => (diff.screens?.[r.screen_id]?.changed_ratio ?? 0) > 0 || viewports.get(r.domain).size > 1),
         ],
         [
-            'Lowest & P0 Evidence',
+            '低分与阻断证据',
             rows.filter((r, i) => i >= rows.length - 3 || r.product_p0 || r.fixture_blockers || r.unknown_blockers),
         ],
     ];
@@ -165,19 +183,19 @@ export function generateRoundReport(card, manifest, contract, skillRoot, artifac
             return [r.screen_id + ' · ' + r.composite.toFixed(2), p];
         }), paths));
     for (const [k, title] of [
-        ['filmstrips', 'P4 Filmstrips'],
-        ['flow_shots', 'P5 Flow shots'],
+        ['filmstrips', '动效帧序列'],
+        ['flow_shots', '任务流截图'],
     ]) {
         if (manifest[k]?.length)
             sections.push('### ' + title, carousel(manifest[k].map((p) => [path.parse(p).name, p]), paths));
     }
-    sections.push(table(['Screen', 'Shell', 'Theme', 'Viewport', ...panels, 'Weights', 'Composite', 'P0', 'P1'], rows.map((r) => [
+    sections.push(table(['屏幕', 'Shell', '主题', '视口', ...panels.map((p) => PANEL_LABEL[p]), '权重', '综合分', '阻断项', '主要项'], rows.map((r) => [
         r.screen_id,
         r.shell,
         r.theme,
         r.viewport,
         ...panels.map((p) => r.panel_scores[p]),
-        r.weights,
+        Object.fromEntries(Object.entries(r.weights).map(([p, w]) => [PANEL_LABEL[p] ?? p, w])),
         r.composite,
         r.product_p0,
         r.product_p1,
@@ -199,11 +217,11 @@ export function generateRoundReport(card, manifest, contract, skillRoot, artifac
             i.file_line || '待追踪',
             i.fix_hint || '复核该区域',
         ]));
-        sections.push('### ' + severity, issues.length ? table(['归属', '屏幕', '问题', 'file:line', '行动'], issues) : '无');
+        sections.push('### ' + SEVERITY_LABEL[severity], issues.length ? table(['归属', '屏幕', '问题', 'file:line', '行动'], issues) : '无');
     }
     if (card.false_positive_issues?.length)
         sections.push('### Dismissed False Positives（已核实误判 · 不计入扣分与停线）', table(['原级别', '屏幕', '原误判描述', '源码依据 (file:line)', '撤回说明'], card.false_positive_issues.map((i) => [
-            i.severity,
+            SEVERITY_LABEL[i.severity],
             i.screen_ids.join(', '),
             i.summary,
             i.file_line,

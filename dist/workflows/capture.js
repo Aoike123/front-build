@@ -9,7 +9,7 @@ import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } fro
 import { copyImages } from '../engine/report-gen.js';
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
 import { captureWorkspaceSnapshot } from '../engine/spec-baseline.js';
-import { anchorPath, inProject, packet, positive, projectHome, roundDir, saveSession, sessionState, workRound, } from './session.js';
+import { anchorPath, inProject, normalizePanels, packet, positive, projectHome, roundDir, saveSession, sessionState, workRound, } from './session.js';
 export const reports = { P3: 'lifecycle_report', P4: 'motion_report', P5: 'flows_report' };
 export const probeSchemas = { P3: 'p3_lifecycle', P4: 'p4_motion', P5: 'p5_usability' };
 export const probeKeys = Object.keys(reports);
@@ -89,7 +89,7 @@ export function formatLaneCommands(entries, panels, dir, pruning, retained, skip
     const commands = [];
     for (const entry of entries) {
         const opts = typeof entry === 'object' && !Array.isArray(entry) ? entry : { cmd: entry };
-        const active = (opts.panels?.length ? opts.panels : panels).filter((p) => panels.includes(p));
+        const active = (opts.panels?.length ? normalizePanels(opts.panels) : panels).filter((p) => panels.includes(p));
         if (!active.length || active.every((p) => skip.has(p)))
             continue;
         const cmd = opts.cmd, raw = typeof cmd === 'string' ? cmd : cmd.join(' ');
@@ -159,7 +159,7 @@ async function runLanes(parallel, serial, root, dir, max, signal) {
 }
 export async function capture(input, signal) {
     const session = sessionState(input), root = session.project_root, n = workRound(session, input.round_index), dir = roundDir(session, n);
-    const panels = input.enabled_panels ?? session.panels;
+    const panels = input.enabled_panels ? normalizePanels(input.enabled_panels) : session.panels;
     normalizeWeights(panels);
     const max = positive(input.max_concurrency ?? 4, 'max_concurrency'), sliceSize = positive(input.max_per_slice ?? 10, 'max_per_slice');
     const anchor = fs.readFileSync(anchorPath(root), 'utf8'), lint = lintStyleAnchor(anchor);

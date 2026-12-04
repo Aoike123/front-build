@@ -5,6 +5,34 @@ import { detectProjectTier, initProjectProfile, createChange, importLegacyBaseli
 import { normalizeWeights } from '../engine/scoring.js';
 import { inlineSchema, validateSchema } from '../engine/schema-validator.js';
 import { RUBRICS } from '../engine/report-gen.js';
+const PANEL_ALIAS = {
+    P1: 'P1',
+    P2: 'P2',
+    P3: 'P3',
+    P4: 'P4',
+    P5: 'P5',
+    visual: 'P1',
+    micro: 'P2',
+    lifecycle: 'P3',
+    motion: 'P4',
+    usability: 'P5',
+};
+export function normalizePanels(raw) {
+    if (!raw?.length)
+        return ['P1', 'P2'];
+    return [...new Set(raw.map((p) => PANEL_ALIAS[p]))];
+}
+function normalizeLanes(lanes) {
+    if (!lanes)
+        return undefined;
+    const mapEntry = (entry) => typeof entry === 'object' && !Array.isArray(entry) && entry.panels
+        ? { ...entry, panels: normalizePanels(entry.panels) }
+        : entry;
+    return {
+        parallel: lanes.parallel.map(mapEntry),
+        serial: lanes.serial.map(mapEntry),
+    };
+}
 export const projectHome = (root) => childPath(fs.realpathSync.native(root), '.frontbuild');
 export function inProject(root, value) {
     root = fs.realpathSync.native(root);
@@ -100,13 +128,13 @@ export function session(input) {
     const target = childPath(childPath(home, 'changes'), id);
     if (fs.existsSync(target))
         throw new Error('Change already exists. Resume it with mode=resume.');
-    const tier = detectProjectTier(root), panels = input.panels ?? ['P1', 'P2'];
+    const tier = detectProjectTier(root), panels = normalizePanels(input.panels);
     normalizeWeights(panels);
     const gate = input.stop_gate ?? { mode: 'average', threshold: 9.5 };
     if (!['average', 'per_screen'].includes(gate.mode) || !(gate.threshold >= 0 && gate.threshold <= 10))
         throw new Error('Invalid stop gate');
     const mode = input.mode ?? 'polish', max = positive(input.max_rounds ?? (mode === 'audit' ? 1 : 3), 'max_rounds');
-    const profile = initProjectProfile(root, input.fast_gate_cmds, input.final_gate_cmds, input.redlines, undefined, input.fixture_tier ?? tier.recommended_tier, input.fixture_lanes);
+    const profile = initProjectProfile(root, input.fast_gate_cmds, input.final_gate_cmds, input.redlines, undefined, input.fixture_tier ?? tier.recommended_tier, normalizeLanes(input.fixture_lanes));
     const template = (name) => fs.readFileSync(path.join(skillRoot, 'templates', name + '.template.md'), 'utf8');
     createChange(root, id, template('proposal'), template('spec_delta'), template('tasks'));
     const state = {

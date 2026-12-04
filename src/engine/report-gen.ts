@@ -16,6 +16,18 @@ export const RUBRICS: Record<Panel, string[]> = {
   P4: ['motion/review-animations.md', 'motion/animation-performance.md'],
   P5: ['usability/critique-rubric.md'],
 };
+const PANEL_LABEL: Record<Panel, string> = {
+  P1: '视觉美学',
+  P2: '细节找茬',
+  P3: '交互与无障碍',
+  P4: '动效流畅度',
+  P5: '任务可用性',
+};
+const SEVERITY_LABEL: Record<'P0' | 'P1' | 'P2', string> = {
+  P0: '阻断级',
+  P1: '主要问题',
+  P2: '细节建议',
+};
 const portable = (p: string) => p.split(path.sep).join('/');
 export function copyImages(imagePaths: Iterable<string>, dest: string): Record<string, string> {
   dest = assertUnlinked(dest);
@@ -128,7 +140,7 @@ export function generateRoundReport(
       ' / ' +
       (contract.max_rounds ?? '∞') +
       ' · ' +
-      panels.join(', ') +
+      panels.map((p) => PANEL_LABEL[p]).join(', ') +
       ' · ' +
       card.stop_gate.mode +
       ' ≥ ' +
@@ -136,17 +148,25 @@ export function generateRoundReport(
     table(['契约', '约定'], Object.entries(contract)),
     '风格锚点 · ' + (contract.style_anchor_summary ?? '未提供摘要'),
     table(
-      ['Panel', 'Rubric file', 'Lines'],
-      panels.flatMap((p) => inventory[p].map((f) => [p, f.path, f.line_count])),
+      ['维度', '标尺文件', '行数'],
+      panels.flatMap((p) => inventory[p].map((f) => [PANEL_LABEL[p], f.path, f.line_count])),
     ),
     '评分区间 · 9.5+ 商用品质 / 8.8–9.4 局部待修 / ≤8.6 结构性缺陷',
     table(
       ['Profile', '归一化权重'],
-      (['A', 'B'] as const).map((p) => [p, normalizeWeights(panels, p)]),
+      (['A', 'B'] as const).map((profile) => [
+        profile,
+        Object.fromEntries(
+          Object.entries(normalizeWeights(panels, profile)).map(([p, w]) => [
+            PANEL_LABEL[p as Panel] ?? p,
+            w,
+          ]),
+        ),
+      ]),
     ),
     '## 二、本轮量化评分与实机对照（Scoring + Real Evidence）',
     table(
-      ['均分', '中位数', '达标屏', '产品 P0', '夹具 P0', '待归属 P0', 'Δ', '停线'],
+      ['均分', '中位数', '达标屏', '产品阻断', '夹具阻断', '待归属阻断', 'Δ', '停线'],
       [
         [
           card.global_average,
@@ -192,7 +212,7 @@ export function generateRoundReport(
       ),
     ],
     [
-      'Lowest & P0 Evidence',
+      '低分与阻断证据',
       rows.filter((r, i) => i >= rows.length - 3 || r.product_p0 || r.fixture_blockers || r.unknown_blockers),
     ],
   ];
@@ -209,8 +229,8 @@ export function generateRoundReport(
       ),
     );
   for (const [k, title] of [
-    ['filmstrips', 'P4 Filmstrips'],
-    ['flow_shots', 'P5 Flow shots'],
+    ['filmstrips', '动效帧序列'],
+    ['flow_shots', '任务流截图'],
   ] as const) {
     if (manifest[k]?.length)
       sections.push(
@@ -223,14 +243,16 @@ export function generateRoundReport(
   }
   sections.push(
     table(
-      ['Screen', 'Shell', 'Theme', 'Viewport', ...panels, 'Weights', 'Composite', 'P0', 'P1'],
+      ['屏幕', 'Shell', '主题', '视口', ...panels.map((p) => PANEL_LABEL[p]), '权重', '综合分', '阻断项', '主要项'],
       rows.map((r) => [
         r.screen_id,
         r.shell,
         r.theme,
         r.viewport,
         ...panels.map((p) => r.panel_scores[p]),
-        r.weights,
+        Object.fromEntries(
+          Object.entries(r.weights).map(([p, w]) => [PANEL_LABEL[p as Panel] ?? p, w]),
+        ),
         r.composite,
         r.product_p0,
         r.product_p1,
@@ -242,7 +264,7 @@ export function generateRoundReport(
       'R' + n + ' ' + card.global_average.toFixed(2),
     ].join(' → '),
   );
-  for (const severity of ['P0', 'P1', 'P2']) {
+  for (const severity of ['P0', 'P1', 'P2'] as const) {
     const issues = (
       [
         ['Product', card.product_issues],
@@ -261,7 +283,7 @@ export function generateRoundReport(
         ]),
     );
     sections.push(
-      '### ' + severity,
+      '### ' + SEVERITY_LABEL[severity],
       issues.length ? table(['归属', '屏幕', '问题', 'file:line', '行动'], issues) : '无',
     );
   }
@@ -271,7 +293,7 @@ export function generateRoundReport(
       table(
         ['原级别', '屏幕', '原误判描述', '源码依据 (file:line)', '撤回说明'],
         card.false_positive_issues.map((i) => [
-          i.severity,
+          SEVERITY_LABEL[i.severity],
           i.screen_ids.join(', '),
           i.summary,
           i.file_line,

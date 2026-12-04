@@ -19,6 +19,7 @@ import { captureWorkspaceSnapshot } from '../engine/spec-baseline.js';
 import {
   anchorPath,
   inProject,
+  normalizePanels,
   packet,
   positive,
   projectHome,
@@ -180,7 +181,9 @@ export function formatLaneCommands(
   const commands: Command[] = [];
   for (const entry of entries) {
     const opts = typeof entry === 'object' && !Array.isArray(entry) ? entry : { cmd: entry };
-    const active = (opts.panels?.length ? opts.panels : panels).filter((p) => panels.includes(p));
+    const active = (opts.panels?.length ? normalizePanels(opts.panels) : panels).filter((p) =>
+      panels.includes(p),
+    );
     if (!active.length || active.every((p) => skip.has(p))) continue;
     const cmd = opts.cmd,
       raw = typeof cmd === 'string' ? cmd : cmd.join(' ');
@@ -253,7 +256,7 @@ export async function capture(input: FrontbuildCaptureInput, signal?: AbortSigna
     root = session.project_root,
     n = workRound(session, input.round_index),
     dir = roundDir(session, n);
-  const panels = input.enabled_panels ?? session.panels;
+  const panels = input.enabled_panels ? normalizePanels(input.enabled_panels) : session.panels;
   normalizeWeights(panels);
   const max = positive(input.max_concurrency ?? 4, 'max_concurrency'),
     sliceSize = positive(input.max_per_slice ?? 10, 'max_per_slice');

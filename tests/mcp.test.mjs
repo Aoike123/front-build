@@ -135,6 +135,14 @@ for (const framing of ['line', 'length'])
       assert.equal((await c.request('unknown')).error.code, -32601);
       assert.equal((await c.malformed()).error.code, -32700);
       assert.deepEqual((await c.request('ping')).result, {});
+      const semanticProject = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-sem-')));
+      t.after(() => fs.rmSync(semanticProject, { recursive: true, force: true }));
+      const semanticStart = await c.request('tools/call', {
+        name: 'frontbuild_session',
+        arguments: { project_root: semanticProject, action: 'start', panels: ['visual', 'micro', 'motion'] },
+      });
+      assert.equal(semanticStart.result.isError, false);
+      assert.deepEqual(JSON.parse(semanticStart.result.content[0].text).session.panels, ['P1', 'P2', 'P4']);
     },
   );
 for (const stop of ['cancel', 'EOF', ...(process.platform === 'win32' ? [] : ['SIGTERM'])])

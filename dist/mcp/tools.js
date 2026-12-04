@@ -17,7 +17,7 @@ const obj = (properties, required = []) => ({
     additionalProperties: false,
 });
 const either = (...anyOf) => ({ anyOf });
-const strings = list(str), panels = list(choice('P1', 'P2', 'P3', 'P4', 'P5'), 1), command = either(str, list(str, 1));
+const strings = list(str), panels = list(choice('visual', 'micro', 'lifecycle', 'motion', 'usability', 'P1', 'P2', 'P3', 'P4', 'P5'), 1), command = either(str, list(str, 1));
 const lane = either(command, obj({ cmd: command, panels, supports_only: bool, supports_panels: bool }, ['cmd']));
 const lanes = obj({ parallel: list(lane), serial: list(lane) }, ['parallel', 'serial']);
 const gate = obj({ mode: choice('average', 'per_screen'), threshold: { type: 'number', minimum: 0, maximum: 10 } }, ['mode', 'threshold']);

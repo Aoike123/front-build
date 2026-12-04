@@ -22,7 +22,7 @@ const obj = (properties: Record<string, JsonSchema>, required: string[] = []): J
 });
 const either = (...anyOf: JsonSchema[]): JsonSchema => ({ anyOf });
 const strings = list(str),
-  panels = list(choice('P1', 'P2', 'P3', 'P4', 'P5'), 1),
+  panels = list(choice('visual', 'micro', 'lifecycle', 'motion', 'usability', 'P1', 'P2', 'P3', 'P4', 'P5'), 1),
   command = either(str, list(str, 1));
 const lane = either(
   command,

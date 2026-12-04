@@ -200,12 +200,13 @@ export interface FixWorkerResult {
 }
 
 export type Panel = 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
+export type PanelInput = Panel | 'visual' | 'micro' | 'lifecycle' | 'motion' | 'usability';
 export type Profile = 'A' | 'B';
 export type PanelScores = Partial<Record<Panel, number>>;
 export type Command = string | string[];
 export type LaneEntry =
   | Command
-  | { cmd: Command; panels?: Panel[]; supports_only?: boolean; supports_panels?: boolean };
+  | { cmd: Command; panels?: PanelInput[]; supports_only?: boolean; supports_panels?: boolean };
 export interface FixtureLanes {
   parallel: LaneEntry[];
   serial: LaneEntry[];
@@ -309,7 +310,7 @@ export type FrontbuildSessionInput = ProjectInput &
     | {
         action: 'start';
         mode?: SessionMode;
-        panels?: Panel[];
+        panels?: PanelInput[];
         auto?: boolean;
         max_rounds?: number;
         stop_gate?: StopGate;
@@ -350,7 +351,7 @@ export type FrontbuildAnchorInput = ProjectInput &
       ))
   );
 export interface FrontbuildCaptureInput extends ProjectInput {
-  enabled_panels?: Panel[];
+  enabled_panels?: PanelInput[];
   declared_screens?: (string | { screen_id: string })[];
   enable_pruning?: boolean;
   max_per_slice?: number;
