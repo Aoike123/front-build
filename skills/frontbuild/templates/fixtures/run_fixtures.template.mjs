@@ -17,7 +17,7 @@ import {
   defaultConcurrency,
   isDirectRun,
   parseCommonArgs,
-  withPreviewServer,
+  withFixtureBrowser,
 } from './_shared_harness.mjs';
 export async function runDualLaneFixtures(opts = {}) {
   const outDir = path.resolve(opts.outDir || '.frontbuild/round-evidence');
@@ -43,6 +43,8 @@ export async function runDualLaneFixtures(opts = {}) {
   // Lane A: Concurrent I/O pool across isolated BrowserContexts
   const fixtureOptions = {
     browser: opts.browser,
+    signal: opts.signal,
+    only: opts.only || null,
     baseUrl: opts.baseUrl,
     storageState: opts.storageState || '',
     blockExternalOrigins: opts.blockExternalOrigins,
@@ -52,7 +54,6 @@ export async function runDualLaneFixtures(opts = {}) {
     async () => needStatic && runners.captureStaticScreens({
       ...laneA,
       outDir: path.join(outDir, 'shots'),
-      only: opts.only || null,
       failFast: Boolean(opts.failFast),
     }),
     async () => needP3 && runners.runLifecycleProbes({ ...laneA, outPath: path.join(outDir, 'lifecycle.json') }),
@@ -62,6 +63,8 @@ export async function runDualLaneFixtures(opts = {}) {
   const failure = settled.find((result) => result.status === 'rejected');
   if (failure) throw failure.reason;
   const [staticResult, lifecycleResult, flowsResult] = settled.map((result) => result.value);
+  const missingShot = lifecycleResult?.probes?.find((probe) => !probe.shot);
+  if (missingShot) throw new Error(`Missing lifecycle screenshot for ${missingShot.probe_id}: ${missingShot.notes}`);
 
   // Lane B: Serial CPU-clean exclusive motion lane (strictly AFTER Lane A finishes)
   let motionResult = null;
@@ -72,6 +75,31 @@ export async function runDualLaneFixtures(opts = {}) {
     });
   }
 
+  opts.signal?.throwIfAborted();
+  const screens = new Map((staticResult?.screens || []).map((s) => [s.screen_id, s]));
+  const usedShots = new Set([...screens.values()].map((s) => s.path));
+  const specialists = [
+    [lifecycleResult, 'mapped_lifecycle_probes'], [motionResult, 'mapped_motion_probes'], [flowsResult, 'mapped_flows'],
+  ];
+  const candidates = specialists.flatMap(([result]) => result?.screens || []);
+  // Prefer a distinct capture per screen when several probes cover the same screens.
+  for (const screen of candidates) {
+    if (screens.has(screen.screen_id) || usedShots.has(screen.path)) continue;
+    screens.set(screen.screen_id, screen);
+    usedShots.add(screen.path);
+  }
+  for (const screen of candidates) {
+    if (!screens.has(screen.screen_id)) screens.set(screen.screen_id, screen);
+  }
+  for (const [result, key] of specialists) {
+    for (const probe of result?.probes || result?.flows || []) {
+      for (const id of probe.mapped_screens) {
+        const screen = screens.get(id);
+        if (screen) screen[key] = [...new Set([...(screen[key] || []), probe.probe_id ?? probe.flow_id])];
+      }
+    }
+  }
+  if (!screens.size) throw new Error('No screens matched the selected panels and --only filter');
   const staticMetrics = (staticResult && staticResult.metrics) || {};
   const manifest = {
     schema_version: '2.0',
@@ -86,7 +114,7 @@ export async function runDualLaneFixtures(opts = {}) {
       failed_screens: staticMetrics.failed_screens || 0,
       carried_forward_screens: 0,
     },
-    screens: (staticResult && staticResult.screens) || [],
+    screens: [...screens.values()],
     lifecycle_report: lifecycleResult ? lifecycleResult.outPath : null,
     motion_report: motionResult ? motionResult.outPath : null,
     filmstrips: motionResult ? motionResult.filmstrips || [] : [],
@@ -104,24 +132,20 @@ async function main() {
   const outDir = opts.outDir || path.resolve('.frontbuild/round-evidence');
   const { chromium } = await import('playwright');
 
-  await withPreviewServer({ baseUrl: opts.baseUrl }, async (baseUrl) => {
-    const browser = await chromium.launch();
-    try {
-      const { manifestPath, manifest } = await runDualLaneFixtures({
-        browser,
-        baseUrl,
-        outDir,
-        panels: opts.panels,
-        skipPanels: opts.skipPanels,
-        only: opts.only,
-        concurrency: opts.concurrency,
-        storageState: opts.storageState,
-        failFast: opts.failFast,
-      });
-      console.log(`Dual-lane capture complete (${manifest.screens.length} screens) -> ${manifestPath}`);
-    } finally {
-      await browser.close();
-    }
+  await withFixtureBrowser({ baseUrl: opts.baseUrl }, chromium, async ({ browser, baseUrl, signal }) => {
+    const { manifestPath, manifest } = await runDualLaneFixtures({
+      browser,
+      signal,
+      baseUrl,
+      outDir,
+      panels: opts.panels,
+      skipPanels: opts.skipPanels,
+      only: opts.only,
+      concurrency: opts.concurrency,
+      storageState: opts.storageState,
+      failFast: opts.failFast,
+    });
+    console.log(`Dual-lane capture complete (${manifest.screens.length} screens) -> ${manifestPath}`);
   });
 }
 

@@ -1,5 +1,5 @@
 /**
- * frontbuild Shared Fixture Harness (Zero External Dependencies, Node 14-24 ESM)
+ * frontbuild Shared Fixture Harness (Zero External Dependencies, Node 20+ ESM)
  *
  * Copy alongside generated fixture scripts as `_shared_harness.mjs`.
  * Provides:
@@ -18,6 +18,48 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+
+export function validateScreenId(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(id)) {
+    throw new Error('Invalid screen_id: ' + id);
+  }
+  return id;
+}
+
+// A probe can be selected directly or through any of its assigned screens.
+export function selectProbes(specs, only) {
+  return specs.flatMap((spec) => {
+    const id = spec.probe_id ?? spec.flow_id;
+    const mapped = spec.mapped_screens?.length ? spec.mapped_screens : [id];
+    const selected = only && !only.has(id) ? mapped.filter((s) => only.has(s)) : mapped;
+    return selected.length ? [{ ...spec, mapped_screens: selected.map(validateScreenId) }] : [];
+  });
+}
+
+export function probeScreens(spec, shot, mapping) {
+  return spec.mapped_screens.map((screen_id) => ({
+    screen_id,
+    filename: path.basename(shot),
+    path: path.resolve(shot),
+    shell: spec.shell || 'web',
+    domain: spec.domain || 'general',
+    theme: spec.theme || 'dark',
+    viewport: spec.viewport || '1440x900',
+    [mapping]: [spec.probe_id ?? spec.flow_id],
+  }));
+}
+
+export function untilAborted(work, signal) {
+  if (!signal) return work;
+  let cancel;
+  const aborted = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  });
+  return Promise.race([work, aborted]).finally(() => signal.removeEventListener('abort', cancel));
+}
 
 export function createRunId() {
   return typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
@@ -66,7 +108,7 @@ export async function killTree(child) {
   signalTree('SIGKILL');
 }
 
-function probeHttpOnce(urlStr, timeoutMs = 2000) {
+function probeHttpOnce(urlStr, signal, timeoutMs = 2000) {
   return new Promise((resolve) => {
     let parsed;
     try {
@@ -78,7 +120,7 @@ function probeHttpOnce(urlStr, timeoutMs = 2000) {
     const client = parsed.protocol === 'https:' ? https : http;
     const req = client.request(
       parsed,
-      { method: 'GET', timeout: timeoutMs },
+      { method: 'GET', timeout: timeoutMs, signal },
       (res) => {
         res.resume();
         resolve(typeof res.statusCode === 'number' && res.statusCode < 400);
@@ -93,57 +135,88 @@ function probeHttpOnce(urlStr, timeoutMs = 2000) {
   });
 }
 
-export async function waitForHttp(urlStr, timeoutMs = 20000, isStopped = () => false) {
+export async function waitForHttp(urlStr, timeoutMs = 20000, stop) {
+  const signal = typeof stop === 'function' ? undefined : stop;
+  const check = () => {
+    signal?.throwIfAborted();
+    if (typeof stop === 'function' && stop()) throw new Error('Preview readiness aborted');
+  };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (isStopped()) return;
-    if (await probeHttpOnce(urlStr)) return;
-    await new Promise((r) => setTimeout(r, 250));
+    check();
+    const ready = await probeHttpOnce(urlStr, signal);
+    check();
+    if (ready) return;
+    await delay(250, undefined, { signal });
   }
   throw new Error(`Preview server did not become ready at ${urlStr} within ${timeoutMs}ms`);
 }
 
 export async function withPreviewServer(opts, fn) {
   const options = opts || {};
-  if (options.baseUrl) {
-    return fn(options.baseUrl);
-  }
-  const port = await getFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const defaultCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const viteBin = path.resolve(process.cwd(), 'node_modules/vite/bin/vite.js');
-  const previewArgs = ['preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'];
-  const args = options.serverArgs || ['vite', ...previewArgs];
-  const useLocalVite = !options.serverCmd && args[0] === 'vite' && fs.existsSync(viteBin);
-  const serverCmd = options.serverCmd || (useLocalVite ? process.execPath : defaultCmd);
-  const serverArgs = useLocalVite ? [viteBin, ...args.slice(1)] : args;
-  const env = { ...process.env, FRONTBUILD_MOCK: '1', ...(options.env || {}) };
-  const serverProc = spawn(serverCmd, serverArgs, {
-    stdio: 'ignore', env,
-    shell: process.platform === 'win32' && !options.serverCmd && !useLocalVite,
-    detached: process.platform !== 'win32',
-  });
-  let stopped = false;
-  const onSignal = () => {
-    stopped = true;
-    killTree(serverProc).catch(() => {});
-  };
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const onSignal = () => controller.abort(new Error('Fixture run interrupted'));
+  const onAbort = () => controller.abort(options.signal.reason);
+  options.signal?.throwIfAborted();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
-  const launchFailure = new Promise((_, reject) => {
-    serverProc.once('error', reject);
-    serverProc.once('exit', (code, signal) => {
-      reject(new Error(`Preview server exited before readiness (${signal || code})`));
-    });
-  });
+  let serverProc;
   try {
-    await Promise.race([launchFailure, waitForHttp(baseUrl, options.timeoutMs || 20000, () => stopped)]);
-    return await fn(baseUrl);
+    if (options.baseUrl) {
+      return await untilAborted(fn(options.baseUrl, signal), signal);
+    }
+    const port = await getFreePort();
+    signal.throwIfAborted();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const defaultCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+    const viteBin = path.resolve(process.cwd(), 'node_modules/vite/bin/vite.js');
+    const previewArgs = ['preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'];
+    const args = options.serverArgs || ['vite', ...previewArgs];
+    const useLocalVite = !options.serverCmd && args[0] === 'vite' && fs.existsSync(viteBin);
+    const serverCmd = options.serverCmd || (useLocalVite ? process.execPath : defaultCmd);
+    const serverArgs = useLocalVite ? [viteBin, ...args.slice(1)] : args;
+    const env = { ...process.env, FRONTBUILD_MOCK: '1', ...(options.env || {}) };
+    serverProc = spawn(serverCmd, serverArgs, {
+      stdio: 'ignore', env,
+      shell: process.platform === 'win32' && !options.serverCmd && !useLocalVite,
+      detached: process.platform !== 'win32',
+    });
+    serverProc.once('error', (err) => controller.abort(err));
+    serverProc.once('exit', (code, signal) => {
+      controller.abort(new Error(`Preview server exited (${signal || code})`));
+    });
+    await waitForHttp(baseUrl, options.timeoutMs || 20000, signal);
+    signal.throwIfAborted();
+    return await untilAborted(fn(baseUrl, signal), signal);
   } finally {
-    stopped = true;
+    options.signal?.removeEventListener('abort', onAbort);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
-    await killTree(serverProc);
+    try {
+      await killTree(serverProc);
+    } catch (err) {
+      if (!signal.aborted) throw err;
+      throw new AggregateError([signal.reason, err], `${signal.reason}. Preview cleanup: ${err.message}`);
+    }
+  }
+}
+
+// Closing the owned browser interrupts Playwright calls, including user flow callbacks.
+export async function withFixtureBrowser(options, chromium, fn) {
+  let launch;
+  let browser;
+  try {
+    return await withPreviewServer(options, async (baseUrl, signal) => {
+      launch = chromium.launch();
+      browser = await untilAborted(launch, signal);
+      signal.throwIfAborted();
+      return fn({ browser, baseUrl, signal });
+    });
+  } finally {
+    if (browser) await browser.close();
+    else if (launch) void launch.then((lateBrowser) => lateBrowser?.close()).catch(() => {});
   }
 }
 
@@ -225,6 +298,8 @@ export function parseViewport(viewport) {
 }
 
 export async function createIsolatedContext(browser, spec, opts = {}) {
+  const { signal } = opts;
+  signal?.throwIfAborted();
   const contextOptions = {
     viewport: parseViewport(spec && spec.viewport),
     colorScheme: spec && spec.theme === 'light' ? 'light' : 'dark',
@@ -241,7 +316,15 @@ export async function createIsolatedContext(browser, spec, opts = {}) {
 
   if (spec && spec.harPath) contextOptions.serviceWorkers = 'block';
   const context = await browser.newContext(contextOptions);
+  let closing;
+  const close = () => {
+    signal?.removeEventListener('abort', onAbort);
+    return closing ??= context.close();
+  };
+  const onAbort = () => { close().catch(() => {}); };
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
+    signal?.throwIfAborted();
     if (spec && spec.harPath) {
       await context.routeFromHAR(spec.harPath, {
         url: spec.harUrl || '**/api/**',
@@ -288,27 +371,31 @@ export async function createIsolatedContext(browser, spec, opts = {}) {
         else document.addEventListener('DOMContentLoaded', inject, { once: true });
       });
     }
-    return { context, page };
+    return { context, page, close };
   } catch (err) {
-    await context.close().catch(() => {});
+    await close().catch(() => {});
     throw err;
   }
 }
 
 export async function waitForPageReady(page, opts = {}) {
+  const { signal } = opts;
+  signal?.throwIfAborted();
   const timeoutMs = opts.timeoutMs || 8000;
   let stateReady = true;
   if (opts.readySelector) {
     try {
-      await page.waitForSelector(opts.readySelector, { state: 'visible', timeout: timeoutMs });
+      await untilAborted(page.waitForSelector(opts.readySelector, { state: 'visible', timeout: timeoutMs }), signal);
     } catch {
+      signal?.throwIfAborted();
       stateReady = false;
     }
   }
   if (opts.waitGoneSelector) {
     try {
-      await page.waitForSelector(opts.waitGoneSelector, { state: 'hidden', timeout: timeoutMs });
+      await untilAborted(page.waitForSelector(opts.waitGoneSelector, { state: 'hidden', timeout: timeoutMs }), signal);
     } catch {
+      signal?.throwIfAborted();
       stateReady = false;
     }
   }
@@ -326,10 +413,10 @@ export async function waitForPageReady(page, opts = {}) {
   });
   let timer;
   try {
-    const fontsReady = await Promise.race([
+    const fontsReady = await untilAborted(Promise.race([
       assetsReady,
       new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
-    ]);
+    ]), signal);
     return { stateReady, fontsReady };
   } finally {
     clearTimeout(timer);

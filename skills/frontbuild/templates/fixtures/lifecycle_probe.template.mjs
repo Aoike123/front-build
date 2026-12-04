@@ -11,12 +11,15 @@ import path from 'node:path';
 import {
   clampConcurrency,
   createIsolatedContext,
+  createRunId,
   defaultConcurrency,
   isDirectRun,
   parseCommonArgs,
+  probeScreens,
+  selectProbes,
   runPool,
   waitForPageReady,
-  withPreviewServer,
+  withFixtureBrowser,
 } from './_shared_harness.mjs';
 
 export const LIFECYCLE_PROBES = [
@@ -42,17 +45,43 @@ async function tryLoadAxeBuilder() {
 }
 
 async function runSingleProbe(browser, spec, AxeBuilder, contextOpts) {
-  const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
+  const { close, page } = await createIsolatedContext(browser, spec, contextOpts);
   try {
-    const checks = {};
     await page.goto(`${contextOpts.baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
-    await waitForPageReady(page, { readySelector: spec.readySelector || spec.triggerSelector });
-
+    const { stateReady } = await waitForPageReady(page, {
+      signal: contextOpts.signal, readySelector: spec.readySelector || spec.triggerSelector,
+      waitGoneSelector: spec.waitGoneSelector,
+    });
+    const checks = { state_ready: stateReady };
+    const shot = 'lifecycle-shots/' + createRunId() + '.png';
+    const shotPath = path.join(contextOpts.reportDir, shot);
+    const evidence = {
+      probe_id: spec.probe_id, name: spec.name, mapped_screens: spec.mapped_screens,
+    };
+    async function failure(status, notes) {
+      const failed = { ...evidence, status, checks, notes };
+      try {
+        await page.screenshot({ path: shotPath });
+        failed.shot = shot;
+      } catch (err) {
+        contextOpts.signal?.throwIfAborted();
+        failed.notes += '. Screenshot failed: ' + err;
+      }
+      return failed;
+    }
+    if (!stateReady) return await failure('BLOCKER', 'Initial page state was not ready. Dialog checks were skipped.');
     const trigger = page.locator(spec.triggerSelector).first();
     const layer = page.locator(spec.layerSelector).first();
-    await trigger.focus();
-    await trigger.click();
-    await layer.waitFor({ state: 'visible', timeout: 5000 });
+    try {
+      await trigger.focus();
+      await trigger.click();
+      await layer.waitFor({ state: 'visible', timeout: 5000 });
+    } catch (err) {
+      contextOpts.signal?.throwIfAborted();
+      checks.opened = false;
+      return await failure('FAIL', 'Dialog failed to open: ' + err);
+    }
+    await page.screenshot({ path: shotPath });
 
     // 1. Hit-test visibility (no z-index occlusion)
     checks.hit_test_visible = await page.evaluate((sel) => {
@@ -138,11 +167,12 @@ async function runSingleProbe(browser, spec, AxeBuilder, contextOpts) {
     if (axeViolations.some((v) => v.impact === 'serious')) {
       warnings.push('axe_serious_violation');
     }
-    const status = blockers.length > 0 ? 'BLOCKER' : warnings.length > 0 ? 'WARN' : 'PASS';
+    let status = warnings.length ? 'WARN' : 'PASS';
+    if (checks.builtin_aria_role_ok === false) status = 'FAIL';
+    if (blockers.length) status = 'BLOCKER';
     return {
-      probe_id: spec.probe_id,
-      name: spec.name,
-      mapped_screens: spec.mapped_screens,
+      ...evidence,
+      shot,
       status,
       checks,
       axe_available: Boolean(AxeBuilder),
@@ -151,26 +181,31 @@ async function runSingleProbe(browser, spec, AxeBuilder, contextOpts) {
       warnings,
     };
   } finally {
-    await context.close();
+    await close();
   }
 }
 
 export async function runLifecycleProbes({
   browser,
+  signal,
   baseUrl,
   outPath = path.resolve('.frontbuild/lifecycle.json'),
   probes = LIFECYCLE_PROBES,
   concurrency = defaultConcurrency(),
   semaphore,
   blockExternalOrigins,
+  only = null,
   storageState = '',
 }) {
   const AxeBuilder = await tryLoadAxeBuilder();
-  const contextOpts = { baseUrl, storageState, blockExternalOrigins };
+  const reportDir = path.dirname(path.resolve(outPath));
+  fs.mkdirSync(path.join(reportDir, 'lifecycle-shots'), { recursive: true });
+  const contextOpts = { signal, baseUrl, storageState, blockExternalOrigins, reportDir };
+  const targets = selectProbes(probes, only);
   const results = await runPool(
-    probes, concurrency, (spec) => runSingleProbe(browser, spec, AxeBuilder, contextOpts), { semaphore },
+    targets, concurrency, (spec) => runSingleProbe(browser, spec, AxeBuilder, contextOpts), { semaphore },
   );
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  signal?.throwIfAborted();
   fs.writeFileSync(
     outPath,
     JSON.stringify(
@@ -185,7 +220,10 @@ export async function runLifecycleProbes({
     ),
     'utf8',
   );
-  return { outPath, probes: results, axe_available: Boolean(AxeBuilder) };
+  const screens = results.flatMap((r, i) => r.shot
+    ? probeScreens(targets[i], path.join(reportDir, r.shot), 'mapped_lifecycle_probes')
+    : []);
+  return { outPath, probes: results, screens, axe_available: Boolean(AxeBuilder) };
 }
 
 async function main() {
@@ -193,20 +231,17 @@ async function main() {
   const outPath = opts.out || (opts.outDir ? path.join(opts.outDir, 'lifecycle.json') : path.resolve('.frontbuild/lifecycle.json'));
   const { chromium } = await import('playwright');
 
-  await withPreviewServer({ baseUrl: opts.baseUrl }, async (baseUrl) => {
-    const browser = await chromium.launch();
-    try {
-      const res = await runLifecycleProbes({
-        browser,
-        baseUrl,
-        outPath,
-        concurrency: opts.concurrency,
-        storageState: opts.storageState,
-      });
-      console.log(`Lifecycle probe complete -> ${res.outPath}`);
-    } finally {
-      await browser.close();
-    }
+  await withFixtureBrowser({ baseUrl: opts.baseUrl }, chromium, async ({ browser, baseUrl, signal }) => {
+    const res = await runLifecycleProbes({
+      browser,
+      signal,
+      baseUrl,
+      outPath,
+      only: opts.only,
+      concurrency: opts.concurrency,
+      storageState: opts.storageState,
+    });
+    console.log(`Lifecycle probe complete -> ${res.outPath}`);
   });
 }
 

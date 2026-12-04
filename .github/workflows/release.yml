@@ -22,6 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [20, 22]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Validate manual release tag
@@ -45,7 +46,12 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
+      - name: Check release tag against all package and plugin versions
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: node --input-type=module -e "import { checkReleaseVersions } from './scripts/pack-release.mjs'; checkReleaseVersions(process.env.RELEASE_TAG)"
       - name: Check repository layout
         shell: bash
         run: |
@@ -109,6 +115,10 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: node scripts/pack-release.mjs
+      - name: Smoke test the packaged consumer installation
+        env:
+          FRONTBUILD_SMOKE_ARCHIVE: dist-release/front-build-${{ inputs.tag || github.ref_name }}-portable.zip
+        run: node --test --test-name-pattern="consumer smoke" tests/fixtures.test.mjs
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}

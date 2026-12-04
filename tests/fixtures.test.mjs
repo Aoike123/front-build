@@ -4,13 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
-import { spawnSync, spawn } from 'node:child_process';
+import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { packRelease } from '../scripts/pack-release.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const releaseTag = 'v' + JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 let dir, harness, runner, motion, adapter, legacy, staticCapture, lifecycle, flows;
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-templates-'));
@@ -93,9 +96,10 @@ test(
         ')}},20);' +
         'await withPreviewServer({serverCmd:process.execPath,serverArgs:["-e",' +
         JSON.stringify(server) +
-        ',file]},()=>{}).catch(()=>{});';
+        ',file]},()=>{throw Error("unexpected callback")}).then(()=>{process.exitCode=1},' +
+        'err=>{if(!/abort|interrupted/i.test(String(err))){console.error(err);process.exitCode=1}});';
       const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
-        stdio: 'ignore',
+        stdio: ['ignore', 'ignore', 'inherit'],
         windowsHide: true,
       });
       assert.equal((await once(child, 'close'))[0], 0);
@@ -166,6 +170,7 @@ test('motion_probe single-object page.evaluate + open/close metrics + reduced-mo
   const makePage = (isRm) => ({
     locator() {
       return {
+        async elementHandles() { return [{}]; },
         first() {
           return {
             async click() {
@@ -177,6 +182,7 @@ test('motion_probe single-object page.evaluate + open/close metrics + reduced-mo
       };
     },
     keyboard: { async press() {} },
+    async waitForFunction() {},
     async goto() {},
     async waitForTimeout() {},
     async screenshot() {},
@@ -232,7 +238,19 @@ test('motion_probe single-object page.evaluate + open/close metrics + reduced-mo
   }
 });
 
-test('playwright_adapter handles retries cleanly AND leaves concurrent run sidecars intact', async () => {
+function resetReporterEnv(t) {
+  for (const key of ['FRONTBUILD_RUN_ID', 'FRONTBUILD_ROUND_DIR', 'FRONTBUILD_MANIFEST_PATH', 'FRONTBUILD_OUT_DIR']) {
+    const previous = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+}
+
+test('playwright_adapter handles retries cleanly AND leaves concurrent run sidecars intact', async (t) => {
+  resetReporterEnv(t);
   const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-tier1-'));
   try {
     const foreign = path.join(tDir, 'foreign-run.s1.frontbuild.json');
@@ -309,7 +327,7 @@ test('run_fixtures shares real semaphore <= 4 across competing Lane A tasks and 
       runners: {
         async captureStaticScreens(o) {
           await compete(o);
-          return { screens: [], metrics: {} };
+          return { screens: [{ screen_id: 'shared' }], metrics: {} };
         },
         async runLifecycleProbes(o) {
           await compete(o);
@@ -339,6 +357,12 @@ test('legacy adapter infers metadata and forwards probe reports', () => {
   assert.equal(result.screens[0].theme, 'light');
   assert.equal(result.screens[0].viewport, '640x480');
   assert.equal(result.motion_report, 'motion.json');
+  const cliManifest = path.join(shots, 'from-cli.json');
+  const cli = spawnSync(process.execPath, [path.join(dir, 'legacy_adapter.mjs'), shots, cliManifest]);
+  assert.equal(cli.status, 0, cli.stderr.toString());
+  const [entry] = JSON.parse(fs.readFileSync(cliManifest)).screens;
+  assert.equal(entry.sanity?.fonts_ready, undefined);
+  assert.equal(entry.sanity?.page_errors, undefined);
 });
 test('static capture filters by --only, retries and surfaces persistent failures', async () => {
   let attempts = 0;
@@ -389,6 +413,7 @@ test('lifecycle and flow runners isolate failures and persist their evidence', a
     /navigation failed/,
   );
   const element = {
+    async elementHandles() { return [{}]; },
     async focus() {},
     async click() {},
     async waitFor() {},
@@ -400,6 +425,7 @@ test('lifecycle and flow runners isolate failures and persist their evidence', a
     },
   };
   const healthy = {
+    async screenshot({ path: p }) { fs.writeFileSync(p, 'image'); },
     async goto() {},
     async waitForSelector() {},
     async waitForTimeout() {},
@@ -439,6 +465,328 @@ test('lifecycle and flow runners isolate failures and persist their evidence', a
   assert.ok(fs.existsSync(flow.flow_shots[0]));
   assert.ok(closed >= 2);
 });
+function fixtureBrowser(makePage) {
+  return {
+    async newContext(options) {
+      const page = makePage(options);
+      return { async newPage() { return page; }, async close() {} };
+    },
+  };
+}
+
+function probePage() {
+  const element = {
+    async elementHandles() { return [{}]; },
+    first() { return this; },
+    async focus() {}, async click() {}, async waitFor() {},
+    async boundingBox() { return null; }, async isVisible() { return true; },
+  };
+  return {
+    locator() { return element; },
+    keyboard: { async press() {} },
+    async waitForFunction() {},
+    async goto() {}, async waitForSelector() {}, async waitForTimeout() {}, async route() {},
+    async screenshot({ path: p }) { fs.writeFileSync(p, 'captured'); },
+    async evaluate(fn) {
+      const code = String(fn);
+      if (code.includes('bannedList') || code.includes('transitionDuration')) return [];
+      if (code.includes('deltas.slice')) return { jank50: 0, loafCount: 0, p95Ms: 16 };
+      if (code.includes('activeDuration')) return 0;
+      return true;
+    },
+  };
+}
+
+test('specialist-only runner captures mapped screens and --only filters every probe lane', async () => {
+  const browser = fixtureBrowser(probePage);
+  const specs = (base, key) => ['keep', 'skip'].map((id) => ({
+    ...base, [key]: base[key] + '-' + id, mapped_screens: [id, 'other-' + id, 'unselected'],
+  }));
+  const runners = {
+    runLifecycleProbes: (opts) => lifecycle.runLifecycleProbes({
+      ...opts, probes: specs(lifecycle.LIFECYCLE_PROBES[0], 'probe_id'),
+    }),
+    runMotionProbes: (opts) => motion.runMotionProbes({ ...opts, probes: specs(motion.MOTION_PROBES[0], 'probe_id') }),
+    runFlowProbes: (opts) => flows.runFlowProbes({ ...opts, flows: specs(flows.FLOW_SPECS[0], 'flow_id') }),
+  };
+  for (const panels of [['P3'], ['P4'], ['P5'], ['P3', 'P4', 'P5']]) {
+    const outDir = path.join(dir, 'specialists-' + panels.join('-'));
+    const selected = ['keep', 'other-keep'];
+    const opts = harness.parseCommonArgs(['--panels', panels.join(','), '--only', selected.join(',')]);
+    const { manifestPath } = await runner.runDualLaneFixtures({ ...opts, browser, baseUrl: 'https://fixture.test', outDir, runners });
+    const manifest = JSON.parse(fs.readFileSync(manifestPath));
+    assert.deepEqual(manifest.screens.map((s) => s.screen_id), selected);
+    for (const screen of manifest.screens) assert.ok(fs.statSync(screen.path).size > 0);
+    for (const [panel, key, report, list, id] of [
+      ['P3', 'mapped_lifecycle_probes', 'lifecycle_report', 'probes', 'probe_id'],
+      ['P4', 'mapped_motion_probes', 'motion_report', 'probes', 'probe_id'],
+      ['P5', 'mapped_flows', 'flows_report', 'flows', 'flow_id'],
+    ]) {
+      if (!panels.includes(panel)) continue;
+      const results = JSON.parse(fs.readFileSync(manifest[report]))[list];
+      assert.equal(results.length, 1);
+      assert.match(results[0][id], /-keep$/);
+      for (const screen of manifest.screens) assert.deepEqual(screen[key], [results[0][id]]);
+      assert.deepEqual(results[0].mapped_screens, selected);
+      const shot = results[0].shot || results[0].framePaths?.[0] || results[0].shots[0];
+      assert.ok(fs.existsSync(path.resolve(path.dirname(manifest[report]), shot)));
+      if (panel === 'P3') assert.match(shot, /^lifecycle-shots\/[\w-]+\.png$/);
+    }
+  }
+  const filter = harness.parseCommonArgs(['--only', 'F1-primary-user-flow-skip']);
+  const byId = await runners.runFlowProbes({ ...filter, browser, baseUrl: 'https://fixture.test', outDir: path.join(dir, 'flow-id') });
+  assert.deepEqual(byId.flows.map((f) => f.flow_id), ['F1-primary-user-flow-skip']);
+});
+
+test('an unopened dialog produces a failed result and the remaining probes reach lifecycle.json', async () => {
+  const browser = fixtureBrowser(() => {
+    const page = probePage();
+    const locator = page.locator;
+    page.locator = (selector) => selector === '#absent'
+      ? { first() { return this; }, async waitFor() { throw Error('not visible'); } }
+      : locator(selector);
+    return page;
+  });
+  const base = lifecycle.LIFECYCLE_PROBES[0];
+  const report = await lifecycle.runLifecycleProbes({
+    browser, baseUrl: 'https://fixture.test', concurrency: 1,
+    probes: [{ ...base, probe_id: 'broken', layerSelector: '#absent' }, base],
+    outPath: path.join(dir, 'open-failure', 'lifecycle.json'),
+  });
+  const [failed, healthy] = JSON.parse(fs.readFileSync(report.outPath)).probes;
+  assert.equal(failed.status, 'FAIL');
+  assert.match(failed.notes, /not visible/);
+  assert.ok(fs.existsSync(path.join(path.dirname(report.outPath), failed.shot)));
+  assert.equal(healthy.status, 'PASS');
+});
+
+test('lifecycle blocks an unready page and fails a missing built-in ARIA role or label', async () => {
+  const browser = fixtureBrowser(() => {
+    const page = probePage();
+    page.waitForSelector = async (selector) => { if (selector === '#missing') throw Error('not ready'); };
+    const evaluate = page.evaluate;
+    page.evaluate = (fn, arg) => String(fn).includes("getAttribute('aria-label')") ? false : evaluate(fn, arg);
+    return page;
+  });
+  const base = lifecycle.LIFECYCLE_PROBES[0];
+  const reportDir = path.join(dir, 'lifecycle-status');
+  const { outPath, screens } = await lifecycle.runLifecycleProbes({
+    browser, baseUrl: 'https://fixture.test', outPath: path.join(reportDir, 'report.json'),
+    probes: [
+      { ...base, probe_id: '../unready', readySelector: '#missing' },
+      { ...base, probe_id: 'aria' },
+    ],
+  });
+  const { probes, axe_available } = JSON.parse(fs.readFileSync(outPath));
+  assert.equal(axe_available, false);
+  assert.deepEqual(probes.map((p) => p.status), ['BLOCKER', 'FAIL']);
+  assert.equal(probes[0].checks.state_ready, false);
+  assert.equal(probes[0].checks.opened, undefined);
+  assert.equal(probes[1].checks.builtin_aria_role_ok, false);
+  probes.forEach((p, i) => {
+    assert.match(p.shot, /^lifecycle-shots\/[\w-]+\.png$/);
+    assert.equal(path.join(reportDir, p.shot), screens[i].path);
+    assert.ok(fs.statSync(screens[i].path).isFile());
+  });
+});
+
+test('flow PASS requires readiness and a completed step', async () => {
+  let executed = false;
+  const browser = fixtureBrowser(() => ({
+    ...probePage(), async waitForSelector(selector) { if (selector === '#missing') throw Error('missing'); },
+  }));
+  const { flows: results } = await flows.runFlowProbes({
+    browser, baseUrl: 'https://fixture.test', outDir: path.join(dir, 'flow-results'),
+    flows: [
+      { flow_id: 'unready', readySelector: '#missing', execute() { executed = true; } },
+      { flow_id: 'placeholder', execute: () => ({ status: 'PASS' }) },
+      { flow_id: 'configured', async execute(page, shot, runStep) {
+        await runStep(() => page.locator('button').first().click());
+        return { status: 'PASS' };
+      } },
+    ],
+  });
+  assert.equal(executed, false);
+  assert.deepEqual(results.map((r) => r.status), ['BLOCKER', 'WARN', 'PASS']);
+  assert.match(results[1].notes, /No completed/);
+});
+
+test('motion records attached hidden layers and checks every CSS duration for zero', async () => {
+  const browser = fixtureBrowser(() => {
+    const page = probePage();
+    const node = { isConnected: true };
+    page.locator().elementHandles = async () => [node];
+    page.waitForFunction = async (fn, arg) => {
+      // The closed selector no longer matches, but the original hidden node is still connected.
+      if (!runInNewContext('(' + fn + ')(args)', { args: arg, document: { querySelector: () => null } })) {
+        throw Error('still in DOM');
+      }
+    };
+    const evaluate = page.evaluate;
+    page.evaluate = async (fn, arg) => {
+      if (!String(fn).includes('transitionDuration')) return evaluate(fn, arg);
+      const styles = [
+        { tagName: 'DIV', transitionDuration: '0s, 0.001s', animationDuration: '0s' },
+        { tagName: 'A', transitionDuration: '0ms', animationDuration: '0s, 1ms' },
+        { tagName: 'BUTTON', transitionDuration: '0ms, 0.0s', animationDuration: '0s' },
+      ];
+      return runInNewContext('(' + fn + ')(selector)', {
+        selector: arg, document: { querySelectorAll: () => styles }, getComputedStyle: (el) => el,
+      });
+    };
+    return page;
+  });
+  const report = await motion.runMotionProbes({ browser, baseUrl: 'https://fixture.test', outDir: path.join(dir, 'durations') });
+  assert.equal(report.probes[0].closeDetached, false);
+  assert.equal(report.reducedMotionSweep[0].status, 'FAIL');
+  assert.deepEqual(Array.from(report.reducedMotionSweep[0].leaks, (l) => l.tag), ['DIV', 'A']);
+});
+
+test('concurrent Playwright runs isolate PNGs, sidecars and manifests across tests and retries', async (t) => {
+  resetReporterEnv(t);
+  const outDir = path.join(dir, 'concurrent');
+  const reporters = Array.from({ length: 2 }, () => {
+    const reporter = new adapter.FrontbuildManifestReporter({ outDir });
+    reporter.onBegin({ workers: 2 });
+    return reporter;
+  });
+  assert.notEqual(reporters[0].runId, reporters[1].runId);
+  const capture = (reporter, testId, retry) => adapter.frontbuildScreenshot({
+    ...probePage(), async screenshot({ path: p }) { fs.writeFileSync(p, reporter.runId + retry); },
+  }, { screen_id: 's1' }, { outDir, runId: reporter.runId, testId, retry });
+  const shots = await Promise.all(reporters.flatMap((r) => [capture(r, 'test', 1), capture(r, 'test', 0)]));
+  assert.equal(new Set(shots.map((s) => s.path)).size, 4);
+  for (const shot of shots) assert.equal(fs.readFileSync(shot.path, 'utf8'), shot.run_id + shot.retry);
+  const publicPath = path.join(outDir, 'evidence_manifest.json');
+  const paths = reporters.map((r) => {
+    const privatePath = r.onEnd({ status: 'passed' });
+    assert.equal(fs.existsSync(publicPath), false);
+    assert.equal(privatePath, path.join(r.runDir, 'evidence_manifest.json'));
+    assert.equal(path.dirname(r.runDir), outDir);
+    return privatePath;
+  });
+  assert.notEqual(paths[0], paths[1]);
+  paths.forEach((p, i) => {
+    const manifest = JSON.parse(fs.readFileSync(p));
+    assert.equal(manifest.run_id, reporters[i].runId);
+    assert.deepEqual(manifest.screens.map((s) => s.retry), [1]);
+    assert.equal(path.dirname(manifest.screens[0].path), reporters[i].runDir);
+    assert.equal(fs.readFileSync(manifest.screens[0].path, 'utf8'), reporters[i].runId + '1');
+  });
+  const conflict = new adapter.FrontbuildManifestReporter({ outDir, runId: 'conflict' });
+  conflict.onBegin({});
+  const owners = await Promise.all(['test/b', 'test_b'].map((t) => capture(conflict, t, 0)));
+  assert.notEqual(owners[0].path, owners[1].path);
+  assert.deepEqual(conflict.onEnd(), { status: 'failed' });
+  assert.equal(fs.existsSync(conflict.manifestPath), false);
+  assert.equal(fs.existsSync(publicPath), false);
+  const invalidDir = path.join(dir, 'invalid');
+  for (const screen_id of ['../outside', '-bad', '', 'file/name']) {
+    await assert.rejects(adapter.frontbuildScreenshot({}, { screen_id }, { outDir: invalidDir }), /Invalid screen_id/);
+  }
+  assert.equal(fs.existsSync(invalidDir), false);
+});
+
+test('Playwright publishes only to the matching round directory or an explicit manifest destination', async (t) => {
+  resetReporterEnv(t);
+  const roundDir = path.join(dir, 'reporter-round');
+  const sharedDir = path.join(dir, 'reporter-shared');
+  const roundManifest = path.join(roundDir, 'evidence_manifest.json');
+  process.env.FRONTBUILD_ROUND_DIR = roundDir;
+  async function finish(options, status = 'passed') {
+    const reporter = new adapter.FrontbuildManifestReporter(options);
+    reporter.onBegin({});
+    const shot = await adapter.frontbuildScreenshot(probePage(), { screen_id: 'home' }, {
+      outDir: options.outDir, testId: 'home-test',
+    });
+    const privatePath = reporter.onEnd({ status });
+    const json = fs.readFileSync(privatePath, 'utf8');
+    assert.equal(JSON.parse(json).screens[0].path, shot.path);
+    assert.equal(path.dirname(shot.path), path.dirname(privatePath));
+    return json;
+  }
+
+  // A capture command supplies the round via its environment to both the reporter and workers.
+  const round = await finish({});
+  assert.equal(fs.readFileSync(roundManifest, 'utf8'), round);
+  const matched = await finish({ outDir: path.relative(process.cwd(), roundDir) });
+  assert.equal(fs.readFileSync(roundManifest, 'utf8'), matched);
+  await finish({ outDir: sharedDir });
+  assert.equal(fs.existsSync(path.join(sharedDir, 'evidence_manifest.json')), false);
+  assert.equal(fs.readFileSync(roundManifest, 'utf8'), matched);
+
+  const envManifest = path.join(dir, 'env-publication', 'custom.json');
+  const optionManifest = path.join(dir, 'option-publication', 'custom.json');
+  process.env.FRONTBUILD_MANIFEST_PATH = envManifest;
+  const fromEnv = await finish({ outDir: roundDir });
+  assert.equal(fs.readFileSync(envManifest, 'utf8'), fromEnv);
+  assert.equal(fs.readFileSync(roundManifest, 'utf8'), matched);
+  const fromOption = await finish({ outDir: sharedDir, manifestPath: optionManifest });
+  await finish({ outDir: sharedDir, manifestPath: optionManifest }, 'failed');
+  assert.equal(fs.readFileSync(optionManifest, 'utf8'), fromOption);
+  assert.equal(fs.readFileSync(envManifest, 'utf8'), fromEnv);
+  assert.equal(fs.existsSync(path.join(sharedDir, 'evidence_manifest.json')), false);
+});
+
+test('abort rejects a hanging Chromium launch and closes a browser that arrives later', { timeout: 3000 }, async () => {
+  const controller = new AbortController();
+  let finishLaunch;
+  let called = false;
+  let closes = 0;
+  const chromium = { launch: () => new Promise((resolve) => { finishLaunch = resolve; }) };
+  const run = harness.withFixtureBrowser({ baseUrl: 'https://fixture.test', signal: controller.signal }, chromium,
+    () => { called = true; });
+  assert.equal(typeof finishLaunch, 'function');
+  controller.abort(new Error('cancel pending launch'));
+  let timer;
+  try {
+    await Promise.race([
+      assert.rejects(run, /cancel pending launch/),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('still waiting for launch')), 1000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    finishLaunch({ async close() { closes++; } });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(called, false);
+  assert.equal(closes, 1);
+});
+
+test('abort during readiness rejects and closes the in-flight context and browser', { timeout: 4000 }, async () => {
+  for (const how of ['abort', 'SIGINT', 'SIGTERM']) {
+    const controller = new AbortController();
+    const closed = [];
+    let reachedEvaluate = false;
+    const interrupt = () => how === 'abort' ? controller.abort() : process.emit(how);
+    const context = {
+      async newPage() {
+        return {
+          waitForSelector() { setImmediate(interrupt); return new Promise(() => {}); },
+          evaluate() { reachedEvaluate = true; },
+        };
+      },
+      async close() { closed.push('context'); },
+    };
+    const chromium = { async launch() { return {
+      async newContext() { return context; }, async close() { closed.push('browser'); },
+    }; } };
+    let readiness;
+    await assert.rejects(harness.withFixtureBrowser({ baseUrl: 'https://fixture.test', signal: controller.signal }, chromium,
+      async ({ browser, signal }) => {
+        const { page, close } = await harness.createIsolatedContext(browser, {}, { signal });
+        try {
+          readiness = harness.waitForPageReady(page, { readySelector: 'main', signal });
+          await readiness;
+        } finally { await close(); }
+      },
+    ), /abort|interrupted/i);
+    await assert.rejects(readiness, /abort|interrupted/i);
+    assert.equal(reachedEvaluate, false);
+    assert.deepEqual(closed.sort(), ['browser', 'context']);
+  }
+});
+
 function zipEntries(bytes) {
   const end = bytes.length - 22,
     entries = new Map();
@@ -474,11 +822,115 @@ function tarEntries(bytes) {
   }
   return entries;
 }
+
+test('pack script rejects every package or plugin version mismatch before creating archives', () => {
+  const fixture = path.join(dir, 'versions');
+  fs.mkdirSync(path.join(fixture, 'scripts'), { recursive: true });
+  const script = path.join(fixture, 'scripts/pack-release.mjs');
+  fs.copyFileSync(path.join(root, 'scripts/pack-release.mjs'), script);
+  const manifests = ['package.json', 'plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
+  for (const invalid of manifests) {
+    for (const name of manifests) {
+      const file = path.join(fixture, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ version: name === invalid ? '1.2.4' : '1.2.3' }));
+    }
+    const result = spawnSync(process.execPath, [script, '--dry-run', '--tag', 'v1.2.3'], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.ok(result.stderr.includes('Version mismatch: ' + invalid), result.stderr);
+    assert.equal(fs.existsSync(path.join(fixture, 'dist-release')), false);
+  }
+});
+
+function checkSkillLinks(bundle) {
+  const skill = path.join(bundle, 'skills/frontbuild');
+  const roles = path.join(skill, 'roles');
+  const rubrics = path.join(skill, 'rubrics') + path.sep;
+  const docs = [path.join(skill, 'SKILL.md'), ...fs.readdirSync(roles)
+    .filter((name) => name.endsWith('.md')).map((name) => path.join(roles, name))];
+  let checkedLinks = 0;
+  for (const doc of docs) {
+    const markdown = fs.readFileSync(doc, 'utf8').replace(/^```[^\n]*\n[\s\S]*?^```[^\n]*/gm, '');
+    const targets = /(?:\]\(\s*|^\s*\[[^\]]+\]:\s*)(?:<([^>]+)>|([^\s)]+))/gm;
+    for (const match of markdown.matchAll(targets)) {
+      const link = match[1] || match[2];
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(link)) continue;
+      checkedLinks++;
+      const target = path.resolve(path.dirname(doc), decodeURIComponent(link.split(/[?#]/)[0]));
+      if (fs.existsSync(target)) continue;
+      const message = path.relative(bundle, doc) + ' links to missing ' + link;
+      if (target.startsWith(rubrics)) console.warn(message);
+      else assert.fail(message);
+    }
+  }
+  assert.ok(checkedLinks > 0, 'Expected relative Markdown links in the packaged skill documentation');
+}
+
+test('consumer smoke verifies skill links and required rubrics, then lists six tools from another cwd', async () => {
+  const outDir = path.join(dir, 'smoke');
+  let archive = process.env.FRONTBUILD_SMOKE_ARCHIVE;
+  if (!archive) {
+    await packRelease({ tag: releaseTag, dryRun: true, outDir });
+    archive = path.join(outDir, `front-build-${releaseTag}-portable.zip`);
+  }
+  const bundle = path.join(outDir, 'plugin');
+  fs.mkdirSync(bundle, { recursive: true });
+  if (process.platform === 'win32') execFileSync('tar.exe', ['-xf', archive, '-C', bundle]);
+  else execFileSync('unzip', ['-q', archive, '-d', bundle]);
+  checkSkillLinks(bundle);
+  const { RUBRICS } = await import(pathToFileURL(path.join(bundle, 'dist/engine/report-gen.js')));
+  const rubricDir = path.join(bundle, 'skills/frontbuild/rubrics');
+  const required = Object.values(RUBRICS).flat();
+  assert.ok(required.length > 0, 'Packaged RUBRICS inventory is empty');
+  for (const rel of required) {
+    const file = path.resolve(rubricDir, rel);
+    assert.ok(file.startsWith(rubricDir + path.sep), 'Rubric outside packaged rubric directory: ' + rel);
+    assert.ok(fs.statSync(file, { throwIfNoEntry: false })?.isFile(), 'Missing required rubric: ' + rel);
+  }
+  const cwd = path.join(outDir, 'consumer');
+  fs.mkdirSync(cwd);
+  const { command, args } = JSON.parse(fs.readFileSync(path.join(bundle, '.mcp.json'))).mcpServers.frontbuild;
+  assert.equal(command, 'node');
+  const child = spawn(process.execPath, args.map((arg) => arg.replace('${CLAUDE_PLUGIN_ROOT}', bundle)), {
+    cwd, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+  });
+  const exit = once(child, 'close');
+  const timer = setTimeout(() => child.kill(), 10000);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = (request) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...request }) + '\n');
+  async function request(id, method, params) {
+    send({ id, method, params });
+    const line = await lines.next();
+    assert.equal(line.done, false, 'MCP closed before ' + method);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, id);
+    assert.ok(response.result, JSON.stringify(response));
+    return response.result;
+  }
+  try {
+    const init = await request(1, 'initialize', {
+      protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'consumer-smoke', version: '1' },
+    });
+    assert.equal(init.protocolVersion, '2024-11-05');
+    assert.ok(init.capabilities.tools);
+    send({ method: 'notifications/initialized' });
+    const { tools } = await request(2, 'tools/list', {});
+    assert.equal(tools.length, 6);
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exit;
+  }
+});
+
 test('release archives have runnable entry points, exclusions, pinned binaries and Unix executable modes', async () => {
   const outDir = path.join(dir, 'packages'),
     prefix = 'skills/frontbuild/anchor/impeccable/scripts/';
-  await packRelease({ tag: 'dry', outDir, dryRun: true });
-  const portable = zipEntries(fs.readFileSync(path.join(outDir, 'front-build-dry-portable.zip')));
+  await packRelease({ tag: releaseTag, outDir, dryRun: true });
+  const portable = zipEntries(fs.readFileSync(path.join(outDir, `front-build-${releaseTag}-portable.zip`)));
   assert.equal(portable.get(prefix + 'impeccable').mode, 0o755);
   for (const name of [
     'dist/mcp/server.js',
@@ -510,9 +962,9 @@ test('release archives have runnable entry points, exclusions, pinned binaries a
     hash = (b) => createHash('sha256').update(b).digest('hex');
   const pins = path.join(fixture, prefix, 'engine-checksums.txt');
   const fetchAsset = async () => new Response(fake);
-  await assert.rejects(packRelease({ root: fixture, tag: 'offline', outDir, fetchAsset }), /SHA-256/);
+  await assert.rejects(packRelease({ root: fixture, tag: releaseTag, outDir, fetchAsset }), /SHA-256/);
   fs.writeFileSync(pins, fs.readFileSync(pins, 'utf8').replace(/[a-f0-9]{64}/g, hash(fake)));
-  const sums = await packRelease({ root: fixture, tag: 'offline', outDir, fetchAsset });
+  const sums = await packRelease({ root: fixture, tag: releaseTag, outDir, fetchAsset });
   assert.equal(sums.length, 6);
   for (const line of sums) {
     const [sum, name] = line.split('  '),

@@ -14,8 +14,10 @@ import {
   createIsolatedContext,
   isDirectRun,
   parseCommonArgs,
+  probeScreens,
+  selectProbes,
   waitForPageReady,
-  withPreviewServer,
+  withFixtureBrowser,
 } from './_shared_harness.mjs';
 
 export const MOTION_PROBES = [
@@ -193,43 +195,51 @@ async function captureFilmstrip(page, spec, outDir) {
 
 export async function runMotionProbes({
   browser,
+  signal,
   baseUrl,
   outDir = path.resolve('.frontbuild/motion'),
   probes: probeSpecs = MOTION_PROBES,
   blockExternalOrigins,
+  only = null,
   storageState = '',
 }) {
   fs.mkdirSync(path.join(outDir, 'frames'), { recursive: true });
   const probes = [];
   const reducedMotionSweep = [];
   const filmstrips = [];
-  const contextOpts = { baseUrl, storageState, blockExternalOrigins };
+  const screens = [];
+  const contextOpts = { signal, baseUrl, storageState, blockExternalOrigins };
 
   // Lane B strictly runs sequentially (concurrency = 1) with an isolated context per probe
-  for (const spec of probeSpecs) {
-    const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
+  const targets = selectProbes(probeSpecs, only);
+  for (const spec of targets) {
+    const { close: closeContext, page } = await createIsolatedContext(browser, spec, contextOpts);
     try {
       await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
-      await waitForPageReady(page, { readySelector: spec.readySelector || spec.triggerSelector });
+      await waitForPageReady(page, { signal: contextOpts.signal, readySelector: spec.readySelector || spec.triggerSelector });
       const layers = [spec.targetSelector, spec.scrimSelector || spec.backdropSelector].filter(Boolean);
       const selector = layers.join(', ');
       const open = await measureWindow(page, () => page.locator(spec.triggerSelector).first().click(), selector);
       let close = null;
       let closeDetached = null;
       if (spec.closeKey) {
+        const nodes = await page.locator(selector).elementHandles();
         close = await measureWindow(page, () => page.keyboard.press(spec.closeKey), selector);
-        const hidden = await Promise.all(layers.map((sel) =>
-          page.locator(sel).first().waitFor({ state: 'hidden', timeout: 1500 }).then(() => true, () => false),
-        ));
-        closeDetached = hidden.every(Boolean);
+        // Closed layers may stay mounted, even after they stop matching the open selector.
+        closeDetached = nodes.length > 0 && await page.waitForFunction(
+          ({ nodes, selector }) => nodes.every((node) => !node.isConnected) && !document.querySelector(selector),
+          { nodes, selector }, { timeout: 1500 },
+        ).then(() => true, () => false);
+        signal?.throwIfAborted();
       }
       if (!closeDetached) {
         // Replay the entrance from the initial page even if dismissal failed or is unspecified.
         await page.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
-        await waitForPageReady(page, { readySelector: spec.readySelector || spec.triggerSelector });
+        await waitForPageReady(page, { signal: contextOpts.signal, readySelector: spec.readySelector || spec.triggerSelector });
       }
       const { framePaths, captureMode } = await captureFilmstrip(page, spec, outDir);
       filmstrips.push(...framePaths);
+      screens.push(...probeScreens(spec, framePaths[framePaths.length - 1], 'mapped_motion_probes'));
       const metrics = close ? [open.metrics, close.metrics] : [open.metrics];
       const nonCompositor = Array.from(new Set(open.props.concat(close ? close.props : [])));
       probes.push({
@@ -250,18 +260,18 @@ export async function runMotionProbes({
               : 'PASS',
       });
     } finally {
-      await context.close();
+      await closeContext();
     }
   }
 
-  for (const spec of probeSpecs) {
-    const { context: rmCtx, page: rmPage } = await createIsolatedContext(browser, spec, {
+  for (const spec of targets) {
+    const { close, page: rmPage } = await createIsolatedContext(browser, spec, {
       ...contextOpts,
       reducedMotion: 'reduce',
     });
     try {
       await rmPage.goto(`${baseUrl}${spec.urlPath}`, { waitUntil: 'domcontentloaded' });
-      await waitForPageReady(rmPage, { readySelector: spec.readySelector || spec.triggerSelector });
+      await waitForPageReady(rmPage, { signal, readySelector: spec.readySelector || spec.triggerSelector });
       await rmPage.locator(spec.triggerSelector).first().click();
       const leakSelector = [spec.targetSelector, spec.scrimSelector || spec.backdropSelector,
         'button, [role="tab"], [role="dialog"], a'].filter(Boolean).join(', ');
@@ -269,18 +279,23 @@ export async function runMotionProbes({
         const bad = [];
         for (const el of document.querySelectorAll(selector)) {
           const cs = getComputedStyle(el);
-          const td = parseFloat(cs.transitionDuration) || 0;
-          const ad = parseFloat(cs.animationDuration) || 0;
-          if (td > 0.01 || ad > 0.01) bad.push({ tag: el.tagName, cls: el.className, td, ad });
+          const td = cs.transitionDuration;
+          const ad = cs.animationDuration;
+          const allZero = [td, ad].every((list) => list.split(',').every((duration) => {
+            const value = duration.trim().match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)(?:ms|s)$/i);
+            return value && Number(value[1]) === 0;
+          }));
+          if (!allZero) bad.push({ tag: el.tagName, cls: el.className, td, ad });
         }
         return bad.slice(0, 10);
       }, leakSelector);
       reducedMotionSweep.push({ probe_id: `RM-${spec.probe_id}`, status: leaks.length === 0 ? 'PASS' : 'FAIL', leaks });
     } finally {
-      await rmCtx.close();
+      await close();
     }
   }
 
+  signal?.throwIfAborted();
   const outJson = path.join(outDir, 'motion.json');
   fs.writeFileSync(
     outJson,
@@ -291,7 +306,7 @@ export async function runMotionProbes({
     ),
     'utf8',
   );
-  return { outPath: outJson, probes, filmstrips, reducedMotionSweep };
+  return { outPath: outJson, probes, filmstrips, reducedMotionSweep, screens };
 }
 
 async function main() {
@@ -299,14 +314,9 @@ async function main() {
   const outDir = opts.outDir || path.resolve('.frontbuild/motion');
   const { chromium } = await import('playwright');
 
-  await withPreviewServer({ baseUrl: opts.baseUrl }, async (baseUrl) => {
-    const browser = await chromium.launch();
-    try {
-      const res = await runMotionProbes({ browser, baseUrl, outDir, storageState: opts.storageState });
-      console.log(`Motion probe complete -> ${res.outPath}`);
-    } finally {
-      await browser.close();
-    }
+  await withFixtureBrowser({ baseUrl: opts.baseUrl }, chromium, async ({ browser, baseUrl, signal }) => {
+    const res = await runMotionProbes({ browser, baseUrl, signal, only: opts.only, outDir, storageState: opts.storageState });
+    console.log(`Motion probe complete -> ${res.outPath}`);
   });
 }
 

@@ -5,30 +5,60 @@
  * `webServer`, parallel `workers`, `retries`, `storageState`, and MSW/Storybook setup.
  *
  * 1. Inside your `.spec.ts` files:
- *    `await frontbuildScreenshot(page, { screen_id, shell, domain, theme, viewport, source_paths }, { outDir })`
+ *    `await frontbuildScreenshot(page, { screen_id, shell, domain, theme, viewport, source_paths }, { outDir, testInfo })`
  * 2. In `playwright.config.ts`:
  *    `reporter: [['./frontbuild.reporter.mjs', { outDir: '.frontbuild/tmp-shots' }]]`
+ *    Each run prints its isolated manifest path. A successful run also publishes to
+ *    manifestPath or FRONTBUILD_MANIFEST_PATH when configured. When outDir matches
+ *    FRONTBUILD_ROUND_DIR, the default publication path is outDir/evidence_manifest.json.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { collectDomSanity } from './static_capture.mjs';
-import { createRunId, waitForPageReady } from './_shared_harness.mjs';
+import { createRunId, validateScreenId, waitForPageReady } from './_shared_harness.mjs';
 
-function safeSegment(value) {
-  return String(value || 'screen').replace(/[^A-Za-z0-9_.-]/g, '_');
+function scopeKey(...parts) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function resolveOutDir(outDir) {
+  return path.resolve(outDir || process.env.FRONTBUILD_OUT_DIR || process.env.FRONTBUILD_ROUND_DIR || '.frontbuild/tmp-shots');
+}
+
+function writeAtomic(file, json) {
+  const temp = file + '.' + createRunId() + '.tmp';
+  try {
+    fs.writeFileSync(temp, json, { flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
-  const outDir = path.resolve(opts.outDir || process.env.FRONTBUILD_OUT_DIR || '.frontbuild/tmp-shots');
-  fs.mkdirSync(outDir, { recursive: true });
+  const screenId = validateScreenId(screenMeta.screen_id);
+  const runId = opts.runId || process.env.FRONTBUILD_RUN_ID || createRunId();
+  let testInfo = opts.testInfo;
+  if (!testInfo && !opts.testId && process.env.TEST_WORKER_INDEX !== undefined) {
+    const { test } = await import('@playwright/test');
+    testInfo = test.info();
+  }
+  const testId = testInfo?.testId || opts.testId || createRunId();
+  const retry = testInfo?.retry ?? opts.retry ?? 0;
+  const outDir = resolveOutDir(opts.outDir);
+  const runDir = path.join(outDir, scopeKey(runId));
+  fs.mkdirSync(runDir, { recursive: true });
 
   const { stateReady, fontsReady } = await waitForPageReady(page, {
     readySelector: screenMeta.readySelector || opts.readySelector,
     waitGoneSelector: screenMeta.waitGoneSelector || opts.waitGoneSelector,
+    signal: opts.signal,
   });
   const dom = await collectDomSanity(page);
-  const filename = `${screenMeta.screen_id}.png`;
-  const shotPath = path.join(outDir, filename);
+  const key = scopeKey(testId, retry, screenId);
+  const filename = key + '.png';
+  const shotPath = path.join(runDir, filename);
   const masks = (opts.maskSelectors || screenMeta.maskSelectors || []).map((sel) => page.locator(sel));
 
   await page.screenshot({
@@ -38,9 +68,6 @@ export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
     ...(masks.length ? { mask: masks } : {}),
   });
 
-  const runId = opts.runId || process.env.FRONTBUILD_RUN_ID || '';
-  const testId = (opts.testInfo && opts.testInfo.testId) || opts.testId || '';
-  const retry = Number((opts.testInfo && opts.testInfo.retry) !== undefined ? opts.testInfo.retry : (opts.retry || 0));
   const entry = {
     run_id: runId,
     test_id: testId,
@@ -68,66 +95,74 @@ export async function frontbuildScreenshot(page, screenMeta, opts = {}) {
     },
   };
 
-  // Scope sidecar by runId + screen_id (and testId when provided) so retries update
-  // cleanly without colliding across concurrent test runs.
-  const scope = runId ? `${safeSegment(runId)}.` : '';
-  const owner = testId ? `${safeSegment(testId)}.` : '';
-  const sidecarPath = path.join(outDir, `${scope}${owner}${safeSegment(screenMeta.screen_id)}.frontbuild.json`);
-  const tempPath = `${sidecarPath}.${createRunId()}.tmp`;
-  try {
-    fs.writeFileSync(tempPath, JSON.stringify(entry, null, 2), 'utf8');
-    fs.renameSync(tempPath, sidecarPath);
-  } finally {
-    fs.rmSync(tempPath, { force: true });
-  }
+  const sidecarPath = path.join(runDir, key + '.frontbuild.json');
+  writeAtomic(sidecarPath, JSON.stringify(entry, null, 2));
   return entry;
 }
 
+// Playwright workers inherit their reporter's run ID. Embedded runs may share a parent process.
+const activeReporters = new Set();
+
 export class FrontbuildManifestReporter {
   constructor(options = {}) {
-    this.inheritedRunId = process.env.FRONTBUILD_RUN_ID;
-    this.runId = this.inheritedRunId || createRunId();
-    this.outDir = path.resolve(options.outDir || process.env.FRONTBUILD_OUT_DIR || '.frontbuild/tmp-shots');
+    const envId = process.env.FRONTBUILD_RUN_ID;
+    const publishing = [...activeReporters].find((reporter) => reporter.runId === envId);
+    this.inheritedRunId = publishing ? publishing.inheritedRunId : envId;
+    this.runId = options.runId || this.inheritedRunId || createRunId();
+    this.outDir = resolveOutDir(options.outDir);
     this.tier = options.tier || 'tier1';
+    this.runDir = path.join(this.outDir, scopeKey(this.runId));
+    this.manifestPath = path.join(this.runDir, 'evidence_manifest.json');
+    const destination = options.manifestPath || process.env.FRONTBUILD_MANIFEST_PATH;
+    const roundDir = process.env.FRONTBUILD_ROUND_DIR;
+    if (destination) this.publishPath = path.resolve(destination);
+    else if (roundDir && path.relative(this.outDir, path.resolve(roundDir)) === '') {
+      this.publishPath = path.join(this.outDir, 'evidence_manifest.json');
+    }
     this.extraReports = options.extraReports || {};
     this.startedAt = 0;
     this.workers = 1;
   }
 
   onBegin(config) {
+    activeReporters.add(this);
     process.env.FRONTBUILD_RUN_ID = this.runId;
-    fs.mkdirSync(this.outDir, { recursive: true });
-    const prefix = `${safeSegment(this.runId)}.`;
-    for (const file of fs.readdirSync(this.outDir, { withFileTypes: true })) {
-      if (file.isFile() && file.name.startsWith(prefix) && file.name.endsWith('.frontbuild.json')) {
-        fs.unlinkSync(path.join(this.outDir, file.name));
+    fs.mkdirSync(this.runDir, { recursive: true });
+    fs.rmSync(this.manifestPath, { force: true });
+    for (const file of fs.readdirSync(this.runDir, { withFileTypes: true })) {
+      if (file.isFile() && file.name.endsWith('.frontbuild.json')) {
+        fs.unlinkSync(path.join(this.runDir, file.name));
       }
     }
     this.startedAt = Date.now();
     this.workers = (config && config.workers) || 1;
   }
 
-  onEnd() {
-    if (!this.inheritedRunId && process.env.FRONTBUILD_RUN_ID === this.runId) {
-      delete process.env.FRONTBUILD_RUN_ID;
+  onEnd(result) {
+    activeReporters.delete(this);
+    if (process.env.FRONTBUILD_RUN_ID === this.runId) {
+      const restore = [...activeReporters].at(-1)?.runId ?? this.inheritedRunId;
+      if (restore) process.env.FRONTBUILD_RUN_ID = restore;
+      else delete process.env.FRONTBUILD_RUN_ID;
     }
-    if (!fs.existsSync(this.outDir)) return null;
+    if (!fs.existsSync(this.runDir)) return;
     const files = fs
-      .readdirSync(this.outDir)
+      .readdirSync(this.runDir)
       .filter((f) => f.endsWith('.frontbuild.json'))
       .sort();
     const screens = [];
     const byScreen = new Map();
     const consumed = [];
     for (const file of files) {
-      const fullPath = path.join(this.outDir, file);
+      const fullPath = path.join(this.runDir, file);
       const entry = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
       if (entry.run_id !== this.runId) continue;
       consumed.push(fullPath);
       const prev = byScreen.get(entry.screen_id);
       if (prev) {
-        if (prev.test_id && entry.test_id && prev.test_id !== entry.test_id) {
-          throw new Error(`Duplicate screen_id: ${entry.screen_id}`);
+        if (prev.test_id !== entry.test_id) {
+          console.error(`Duplicate screen_id: ${entry.screen_id} in tests ${prev.test_id} and ${entry.test_id}`);
+          return { status: 'failed' };
         }
         if ((entry.retry || 0) >= (prev.retry || 0)) {
           byScreen.set(entry.screen_id, entry);
@@ -137,9 +172,6 @@ export class FrontbuildManifestReporter {
       }
     }
     for (const entry of byScreen.values()) screens.push(entry);
-    for (const fullPath of consumed) {
-      fs.rmSync(fullPath, { force: true });
-    }
     const manifest = {
       schema_version: '2.0',
       run_id: this.runId,
@@ -160,9 +192,15 @@ export class FrontbuildManifestReporter {
       flows_report: this.extraReports.flows_report || null,
       flow_shots: this.extraReports.flow_shots || [],
     };
-    const outPath = path.join(this.outDir, 'evidence_manifest.json');
-    fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2), 'utf8');
-    return outPath;
+    const json = JSON.stringify(manifest, null, 2);
+    writeAtomic(this.manifestPath, json);
+    if (this.publishPath && this.publishPath !== this.manifestPath && (!result || result.status === 'passed')) {
+      fs.mkdirSync(path.dirname(this.publishPath), { recursive: true });
+      writeAtomic(this.publishPath, json);
+    }
+    for (const fullPath of consumed) fs.rmSync(fullPath, { force: true });
+    console.log('Frontbuild evidence manifest: ' + this.manifestPath);
+    return this.manifestPath;
   }
 }
 

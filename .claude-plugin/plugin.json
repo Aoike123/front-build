@@ -9,10 +9,7 @@
     "url": "https://github.com/Aoike123"
   },
   "homepage": "https://github.com/Aoike123/front-build",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/Aoike123/front-build"
-  },
+  "repository": "https://github.com/Aoike123/front-build",
   "license": "MIT",
   "keywords": [
     "claude-code",

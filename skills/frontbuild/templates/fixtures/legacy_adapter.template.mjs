@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // Customize these token lists during Stage 2 to match your project's naming conventions
 const KNOWN_SHELLS = ['desktop', 'mobile', 'embedded', 'standalone', 'web'];
@@ -49,15 +50,6 @@ export function buildManifestFromShotDir(shotsDir, outManifestPath, extras = {})
     return {
       ...meta,
       path: absPath,
-      sanity: {
-        fonts_ready: true,
-        state_ready: true,
-        page_errors: 0,
-        broken_images: 0,
-        failed_assets: 0,
-        horizontal_overflow: false,
-        leaked_tokens: [],
-      },
     };
   });
   const payload = {
@@ -77,7 +69,7 @@ export function buildManifestFromShotDir(shotsDir, outManifestPath, extras = {})
   return payload;
 }
 
-if (process.argv[1] && process.argv[1].endsWith('legacy_adapter.template.mjs')) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   const shotsDir = path.resolve(process.argv[2] || '.');
   const outPath = path.resolve(process.argv[3] || path.join(shotsDir, 'evidence_manifest.json'));
   const m = buildManifestFromShotDir(shotsDir, outPath);

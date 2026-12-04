@@ -22,7 +22,7 @@ import {
   parseCommonArgs,
   runPool,
   waitForPageReady,
-  withPreviewServer,
+  withFixtureBrowser,
   withRetry,
 } from './_shared_harness.mjs';
 
@@ -71,7 +71,7 @@ export async function collectDomSanity(page) {
 }
 
 async function captureSingleScreen(browser, outDir, spec, contextOpts) {
-  const { context, page } = await createIsolatedContext(browser, spec, contextOpts);
+  const { close, page } = await createIsolatedContext(browser, spec, contextOpts);
   try {
     const pageErrors = [];
     const failedAssets = [];
@@ -88,7 +88,7 @@ async function captureSingleScreen(browser, outDir, spec, contextOpts) {
       if (act.type === 'waitMs') await page.waitForTimeout(act.ms);
     }
 
-    const { stateReady, fontsReady } = await waitForPageReady(page, {
+    const { stateReady, fontsReady } = await waitForPageReady(page, { signal: contextOpts.signal,
       readySelector: spec.readySelector,
       waitGoneSelector: spec.waitGoneSelector,
     });
@@ -128,12 +128,13 @@ async function captureSingleScreen(browser, outDir, spec, contextOpts) {
       },
     };
   } finally {
-    await context.close();
+    await close();
   }
 }
 
 export async function captureStaticScreens({
   browser,
+  signal,
   baseUrl,
   outDir,
   screens = SCREENS,
@@ -145,11 +146,14 @@ export async function captureStaticScreens({
   failFast = false,
 }) {
   fs.mkdirSync(outDir, { recursive: true });
-  const targets = only ? screens.filter((s) => only.has(s.screen_id)) : screens;
+  const targets = only ? screens.filter((s) =>
+    [s.screen_id, ...(s.mapped_lifecycle_probes || []), ...(s.mapped_motion_probes || []), ...(s.mapped_flows || [])]
+      .some((id) => only.has(id)),
+  ) : screens;
   const startedAt = Date.now();
   let retriedScreens = 0;
   let failedScreens = 0;
-  const contextOpts = { baseUrl, storageState, blockExternalOrigins, freezeStatic: true };
+  const contextOpts = { signal, baseUrl, storageState, blockExternalOrigins, freezeStatic: true };
 
   const captured = await runPool(targets, concurrency, async (spec) => {
     try {
@@ -161,6 +165,7 @@ export async function captureStaticScreens({
       value.sanity.retries = retries;
       return value;
     } catch (err) {
+      signal?.throwIfAborted();
       if (failFast) throw err;
       failedScreens += 1;
       return {
@@ -207,22 +212,17 @@ async function main() {
   const outDir = opts.outDir || path.resolve('.frontbuild/tmp-shots');
   const { chromium } = await import('playwright');
 
-  await withPreviewServer({ baseUrl: opts.baseUrl }, async (baseUrl) => {
-    const browser = await chromium.launch();
-    let result;
-    try {
-      result = await captureStaticScreens({
-        browser,
-        baseUrl,
-        outDir,
-        only: opts.only,
-        concurrency: opts.concurrency,
-        storageState: opts.storageState,
-        failFast: opts.failFast,
-      });
-    } finally {
-      await browser.close();
-    }
+  await withFixtureBrowser({ baseUrl: opts.baseUrl }, chromium, async ({ browser, baseUrl, signal }) => {
+    const result = await captureStaticScreens({
+      browser,
+      signal,
+      baseUrl,
+      outDir,
+      only: opts.only,
+      concurrency: opts.concurrency,
+      storageState: opts.storageState,
+      failFast: opts.failFast,
+    });
 
     const manifestPath = path.join(outDir, 'evidence_manifest.json');
     fs.writeFileSync(

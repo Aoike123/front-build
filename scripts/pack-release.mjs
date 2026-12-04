@@ -138,6 +138,15 @@ function tarGz(files) {
   }
   return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
 }
+export function checkReleaseVersions(tag, root = project) {
+  if (typeof tag !== 'string' || !/^v\d+\.\d+\.\d+(?:-[\w-]+(?:\.[\w-]+)*)?(?:\+[\w-]+(?:\.[\w-]+)*)?$/.test(tag))
+    throw new Error('Expected a version tag such as v1.2.3');
+  for (const name of ['package.json', 'plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
+    const { version } = JSON.parse(fs.readFileSync(path.join(root, name), 'utf8'));
+    if (version !== tag.slice(1)) throw new Error(`Version mismatch: ${name} has ${version}, tag is ${tag}`);
+  }
+}
+
 export async function packRelease({
   tag,
   root = project,
@@ -145,8 +154,7 @@ export async function packRelease({
   dryRun = false,
   fetchAsset = fetch,
 }) {
-  if (typeof tag !== 'string' || !/^[A-Za-z0-9][\w.-]*$/.test(tag))
-    throw new Error('Expected a literal release tag');
+  checkReleaseVersions(tag, root);
   const files = inventory(root),
     prefix = 'front-build-' + tag + '-';
   fs.mkdirSync(outDir, { recursive: true });
@@ -200,7 +208,8 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   const args = process.argv.slice(2),
     get = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
   const result = await packRelease({
-    tag: get('--tag') ?? process.env.RELEASE_TAG ?? (args.includes('--dry-run') ? 'dry-run' : undefined),
+    tag: get('--tag') ?? process.env.RELEASE_TAG ?? (args.includes('--dry-run')
+      ? 'v' + JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8')).version : undefined),
     outDir: get('--out-dir'),
     dryRun: args.includes('--dry-run'),
   });
