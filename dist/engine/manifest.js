@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { canonicalPath, childPath, readJson, skillRoot, writeBytesAtomic, writeJsonAtomic, } from './fs-utils.js';
+import { canonicalPath, childPath, readJson, skillRoot, writeJsonAtomic, } from './fs-utils.js';
 import { validateSchema } from './schema-validator.js';
+import { copyImages } from './report-gen.js';
 export const SCREEN_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const reports = ['lifecycle_report', 'motion_report', 'flows_report'];
 const images = ['filmstrips', 'flow_shots'];
@@ -25,7 +26,7 @@ function inside(root, p) {
     const rel = path.relative(root, p);
     return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
-export function loadManifest(manifestPath, allowedRoots) {
+export function loadManifest(manifestPath, allowedRoots, probeEvidence) {
     const roots = allowedRoots?.map(canonicalPath);
     function resolve(base, name) {
         const p = canonicalPath(path.resolve(base, name));
@@ -46,6 +47,14 @@ export function loadManifest(manifestPath, allowedRoots) {
     for (const k of images)
         if (data[k])
             data[k] = data[k].map((p) => resolve(base, p));
+    if (data.lifecycle_report) {
+        const dir = path.dirname(data.lifecycle_report);
+        mapPngRefs(readJson(data.lifecycle_report), (name) => {
+            const png = resolve(dir, name);
+            probeEvidence?.add(png);
+            return png;
+        });
+    }
     if (data.flows_report) {
         const dir = path.dirname(data.flows_report);
         const shots = new Set(data.flow_shots);
@@ -55,6 +64,14 @@ export function loadManifest(manifestPath, allowedRoots) {
         });
         if (shots.size)
             data.flow_shots = [...shots];
+    }
+    if (probeEvidence) {
+        for (const key of reports)
+            if (data[key])
+                probeEvidence.add(data[key]);
+        for (const key of images)
+            for (const png of data[key] ?? [])
+                probeEvidence.add(png);
     }
     return data;
 }
@@ -100,29 +117,28 @@ export function mergePrunedManifest(previous, partial, prunedScreens = [], prune
     check(merged);
     return merged;
 }
-export function copyProbeReports(manifest, dest, stagedImages, relative = false) {
+export function copyProbeReports(manifest, dest, stagedImages, relative = false, sourceRoot) {
     const staged = new Map(Object.entries(stagedImages).map(([p, target]) => [canonicalPath(p), canonicalPath(target)]));
     for (const key of reports) {
         const source = manifest[key];
         if (!source)
             continue;
         const target = childPath(dest, key + '.json');
-        if (key === 'lifecycle_report') {
-            if (canonicalPath(source) !== target)
-                writeBytesAtomic(target, fs.readFileSync(source));
-        }
-        else {
-            const updated = mapPngRefs(readJson(source), (name) => {
-                const orig = canonicalPath(path.resolve(path.dirname(source), name));
-                const shot = staged.get(orig);
-                if (!shot)
-                    return orig;
-                if (!inside(canonicalPath(dest), shot))
-                    throw new Error('Staged image outside destination: ' + shot);
-                return path.relative(dest, shot).split(path.sep).join('/');
-            });
-            writeJsonAtomic(target, updated);
-        }
+        const updated = mapPngRefs(readJson(source), (name) => {
+            const orig = canonicalPath(path.resolve(path.dirname(source), name));
+            // Lifecycle probe shots can be independent of the screen/filmstrip inventory.
+            if (key === 'lifecycle_report' && !staged.has(orig)) {
+                const copied = copyImages([orig], childPath(dest, 'shots'), sourceRoot ?? path.dirname(source));
+                staged.set(orig, canonicalPath(copied[orig]));
+            }
+            const shot = staged.get(orig);
+            if (!shot || !fs.statSync(shot, { throwIfNoEntry: false })?.isFile())
+                throw new Error('PNG reference has no staged image: ' + name);
+            if (!inside(canonicalPath(dest), shot))
+                throw new Error('Staged image outside destination: ' + shot);
+            return path.relative(dest, shot).split(path.sep).join('/');
+        });
+        writeJsonAtomic(target, updated);
         manifest[key] = relative ? path.basename(target) : target;
     }
 }

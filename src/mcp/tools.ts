@@ -171,7 +171,8 @@ const definitions = {
       ),
       action('archive', {
         final_round_dir: str,
-        run_final_gate: bool,
+        allow_superseded: { ...bool, description: 'Allow an earlier round only if the latest completed round has zero P0 issues and no blockers.' },
+        run_final_gate: { ...bool, description: 'Configured final gates always run on archive. False is allowed only when no commands are configured.' },
         remaining_roadmap_md: str,
         artifact_dir: str,
       }),

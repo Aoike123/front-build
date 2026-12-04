@@ -8,8 +8,8 @@ import { checkPngSanity, compareRounds } from '../engine/pixel-diff.js';
 import { buildSemanticSlices, computePruningPlan, normalizeWeights, PROBES } from '../engine/scoring.js';
 import { copyImages } from '../engine/report-gen.js';
 import { lintStyleAnchor } from '../engine/anchor-lint.js';
-import { captureWorkspaceSnapshot } from '../engine/spec-baseline.js';
-import { anchorPath, inProject, normalizePanels, packet, positive, projectHome, roundDir, saveSession, sessionState, workRound, } from './session.js';
+import { captureWorkspaceSnapshot, inspectBaseline, withArchiveLock } from '../engine/spec-baseline.js';
+import { anchorPath, checkpointArchivedRound, inProject, normalizePanels, packet, positive, projectHome, roundDir, saveSession, sessionState, workRound, } from './session.js';
 export const reports = { P3: 'lifecycle_report', P4: 'motion_report', P5: 'flows_report' };
 export const probeSchemas = { P3: 'p3_lifecycle', P4: 'p4_motion', P5: 'p5_usability' };
 export const probeKeys = Object.keys(reports);
@@ -158,7 +158,18 @@ async function runLanes(parallel, serial, root, dir, max, signal) {
     }
 }
 export async function capture(input, signal) {
-    const session = sessionState(input), root = session.project_root, n = workRound(session, input.round_index), dir = roundDir(session, n);
+    return withArchiveLock(projectHome(input.project_root), () => captureRound(input, signal), signal);
+}
+async function captureRound(input, signal) {
+    const session = sessionState(input), root = session.project_root;
+    if (session.archived_round === undefined) {
+        const { archived } = inspectBaseline(projectHome(root), session.change_id);
+        if (archived)
+            checkpointArchivedRound(session, archived.receipt.final_round);
+    }
+    if (session.archived_round !== undefined)
+        throw new Error('Change already archived at round ' + session.archived_round);
+    const n = workRound(session, input.round_index), dir = roundDir(session, n);
     const panels = input.enabled_panels ? normalizePanels(input.enabled_panels) : session.panels;
     normalizeWeights(panels);
     const max = positive(input.max_concurrency ?? 4, 'max_concurrency'), sliceSize = positive(input.max_per_slice ?? 10, 'max_per_slice');
@@ -332,17 +343,17 @@ export async function capture(input, signal) {
     if (!present.size)
         throw new Error('Empty evidence manifest');
     const paths = manifest.screens.map((s) => s.path);
-    const sanity = checkPngSanity(paths);
+    const sanity = checkPngSanity([...new Set(paths.map((p) => fs.realpathSync.native(p)))]);
     writeJsonAtomic(childPath(dir, 'png_sanity.json'), sanity);
     if (!sanity.ok || manifest.screens.some((s) => s.sanity?.capture_error))
         throw new Error('Invalid capture evidence: ' + JSON.stringify(sanity));
-    const mapped = copyImages([...paths, ...(manifest.filmstrips ?? []), ...(manifest.flow_shots ?? [])], childPath(dir, 'shots'));
+    const mapped = copyImages([...paths, ...(manifest.filmstrips ?? []), ...(manifest.flow_shots ?? [])], childPath(dir, 'shots'), root);
     for (const s of manifest.screens)
         s.path = mapped[s.path];
     for (const k of ['flow_shots', 'filmstrips'])
         if (manifest[k])
             manifest[k] = manifest[k].map((p) => mapped[p]);
-    copyProbeReports(manifest, dir, mapped);
+    copyProbeReports(manifest, dir, mapped, false, root);
     const screenHashes = hashes(manifest), diff = compareRounds(prior ? byId(prior) : {}, byId(manifest), expected);
     const cached = manifest.screens
         .filter((s) => s.carried_forward &&
@@ -400,7 +411,6 @@ export async function capture(input, signal) {
         state.pending_tasks = tasks;
         writeJsonAtomic(statePath, state);
         session.round_index = n;
-        delete session.archived_round;
         saveSession(session);
         if (oldState)
             cleanNeutral(oldState);

@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   assertUnlinked,
   canonicalPath,
@@ -10,6 +11,7 @@ import {
   childPath,
   readJson,
   sha256Hex,
+  sourcePath,
   writeJsonAtomic,
   writeTextAtomic,
   writeBytesAtomic,
@@ -17,10 +19,12 @@ import {
 import { loadManifest, copyProbeReports } from './manifest.js';
 import { lintStyleAnchor } from './anchor-lint.js';
 import { decodePng } from './pixel-diff.js';
-import { copyImages } from './report-gen.js';
+import { artifactChangeDir, artifactManifestFile, artifactRoundDir, copyImages, type ArtifactKind, type ArtifactManifest } from './report-gen.js';
 import { SHARED_GLOBS } from './scoring.js';
 import type {
   Command,
+  ArchiveResult,
+  PublishReceipt,
   EvidenceManifest,
   EvidenceScreen,
   FixtureLanes,
@@ -46,12 +50,13 @@ const ignored = new Set([
 const homeDir = (root: string) => childPath(fs.realpathSync.native(root), '.frontbuild');
 const portable = (p: string) => p.split(path.sep).join('/');
 const readText = (p: string) => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
-function walk(root: string, depth = Infinity, skip = ignored, skipCache = false): string[] {
+function walk(root: string, depth = Infinity, skip = ignored, skipCache = false, sourceRoot?: string): string[] {
   const files: string[] = [];
   function visit(dir: string, remaining: number) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       if (skip.has(e.name)) continue;
       const p = path.join(dir, e.name);
+      if (sourceRoot) sourcePath(p, sourceRoot);
       if (e.isDirectory()) {
         if (remaining > 0 && !(skipCache && e.name.startsWith('.cache'))) visit(p, remaining - 1);
       } else files.push(p);
@@ -173,6 +178,58 @@ export function captureDirtySnapshot(projectRoot: string): string[] {
 }
 export function captureWorkspaceSnapshot(projectRoot: string): string[] {
   return snapshot(projectRoot, true);
+}
+export function generatedProjectPaths(root: string, files: string[], previous: string[] = []) {
+  const paths = new Set(previous);
+  for (const file of files) {
+    const rel = path.relative(root, file);
+    if (rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) paths.add(portable(rel));
+  }
+  return [...paths].sort();
+}
+// Snapshot individual output files around the fixture invocation. A manifest at the project root
+// can share its directory with product code; only probe evidence and isolated run folders belong to it.
+export function spotOutputSnapshot(
+  root: string, manifestDir: string, reportDir: string, sourceFiles: Set<string>,
+  evidence?: { files: Set<string>; run_id?: string; floor: bigint },
+) {
+  const files = new Map<string, string>();
+  const runHash = evidence?.run_id && sha256Hex(JSON.stringify([evidence.run_id]));
+  const dirs = new Set([manifestDir, reportDir]);
+  // A published manifest can live separately from its run's screenshots and sidecars.
+  if (runHash && evidence) for (const file of evidence.files) {
+    const parts = path.relative(root, file).split(path.sep);
+    const i = parts.indexOf(runHash);
+    if (i >= 0) dirs.add(path.join(root, ...parts.slice(0, i + 1)));
+  }
+  for (const dir of dirs) {
+    const relative = path.relative(root, dir);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative) || !fs.existsSync(dir))
+      continue;
+    const shared = !relative || [...sourceFiles].some((file) => {
+      const rel = path.relative(dir, file);
+      return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+    });
+    for (const file of walk(dir)) {
+      if (sourceFiles.has(file)) continue;
+      if (shared && evidence && !evidence.files.has(file)) {
+        const parts = path.relative(dir, file).split(path.sep);
+        const localEvidence = parts.length === 1 && /(?:\.png|\.frontbuild\.json|^evidence_manifest\.json)$/i.test(parts[0]);
+        if (!localEvidence && !(runHash && parts.includes(runHash))) continue;
+      }
+      const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat?.isFile()) continue;
+      if (dir !== manifestDir && dir !== reportDir && evidence &&
+          stat.ctimeNs < evidence.floor && stat.mtimeNs < evidence.floor) continue;
+      files.set(file, [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'));
+    }
+  }
+  return files;
+}
+export function workspaceSha(snapshot: string[], generatedPaths: string[] = []) {
+  const outputs = new Set(generatedPaths);
+  const source = outputs.size ? snapshot.filter((entry) => !outputs.has(JSON.parse(entry)[0])) : snapshot;
+  return sha256Hex(JSON.stringify(source));
 }
 
 export function verifyDirtyProtection(
@@ -356,8 +413,10 @@ export function inferredManifest(
   shots: Iterable<string>,
   adapter: string,
   tier: FixtureTier = 'legacy',
+  sourceRoot?: string,
 ): EvidenceManifest {
   const screens = [...shots].sort().map((p): EvidenceScreen => {
+    p = sourcePath(p, sourceRoot);
     const stem = path.parse(p).name,
       words = stem
         .toLowerCase()
@@ -389,12 +448,13 @@ export function inferredManifest(
   return { schema_version: '2.0', tier, adapter, generated_at: new Date().toISOString(), screens };
 }
 
-function storeEvidence(stage: string, manifest: EvidenceManifest) {
+function storeEvidence(stage: string, manifest: EvidenceManifest, sourceRoot: string) {
   const dest = childPath(stage, 'shots');
   fs.rmSync(dest, { recursive: true, force: true });
   const mapped = copyImages(
     [...manifest.screens.map((s) => s.path), ...(manifest.filmstrips ?? []), ...(manifest.flow_shots ?? [])],
     dest,
+    sourceRoot,
   );
   const relative = (src: string) => portable(path.relative(stage, mapped[src]));
   for (const s of manifest.screens) {
@@ -403,12 +463,14 @@ function storeEvidence(stage: string, manifest: EvidenceManifest) {
   }
   for (const k of ['filmstrips', 'flow_shots'] as const)
     if (manifest[k]) manifest[k] = manifest[k].map(relative);
-  copyProbeReports(manifest, stage, mapped, true);
+  copyProbeReports(manifest, stage, mapped, true, sourceRoot);
   for (const name of ['manifest.json', 'evidence_manifest.json'])
     writeJsonAtomic(childPath(stage, name), manifest);
   loadManifest(path.join(stage, 'evidence_manifest.json'), [stage]);
 }
 
+const leftoverLocks = new Map<string, string>();
+const waiter = new Int32Array(new SharedArrayBuffer(4));
 function staleLock(lock: string) {
   const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
   if (!stat || !stat.isFile() || stat.isSymbolicLink()) return false;
@@ -419,16 +481,19 @@ function staleLock(lock: string) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw err;
   }
-  if (!owner) return Date.now() - stat.mtimeMs >= 1000;
+  const abandoned = Date.now() - stat.mtimeMs >= 1000 && 'incomplete:' + stat.ino + ':' + stat.mtimeMs;
+  if (!owner) return abandoned;
   let pid: number;
   try {
     const record = JSON.parse(owner);
     pid = typeof record === 'number' ? record : record.pid;
+    if (record.released === true && !record.unlinking) return owner;
+    if (pid === process.pid && record.nonce && record.nonce === leftoverLocks.get(lock)) return owner;
   } catch {
-    return Date.now() - stat.mtimeMs >= 1000;
+    return abandoned;
   }
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  return ownerGone(pid);
+  return ownerGone(pid) && owner;
 }
 function ownerGone(pid: number) {
   try {
@@ -438,79 +503,237 @@ function ownerGone(pid: number) {
     return (err as NodeJS.ErrnoException).code === 'ESRCH';
   }
 }
-function acquireLock(dir: string) {
-  const lock = childPath(dir, '.baseline.lock');
+function tryAcquireLock(dir: string, name: '.baseline.lock' | '.archive.lock') {
+  const lock = childPath(dir, name);
   const exclusive = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR;
-  const deadline = Date.now() + 5000;
-  const waiter = new Int32Array(new SharedArrayBuffer(4));
-  while (true) {
-    let fd: number;
-    try {
-      fd = fs.openSync(lock, exclusive, 0o600);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      if (Date.now() >= deadline) throw new Error('Could not acquire baseline lock: ' + lock);
-      if (staleLock(lock)) {
-        // A unique claim identifies its owner even if it dies before writing.
-        // Competing reclaimers yield, then recheck the lock under their claim.
-        const claim = childPath(dir, '.baseline-reclaimer-' + process.pid + '-' + createRunId());
-        fs.writeFileSync(claim, '', { flag: 'wx' });
-        try {
-          const competing = fs.readdirSync(dir).some((name) => {
-            const m = /^\.baseline-reclaimer-(\d+)-[\da-f-]+$/.exec(name);
-            if (!m || name === path.basename(claim)) return false;
-            if (!ownerGone(Number(m[1]))) return true;
-            fs.rmSync(childPath(dir, name), { force: true });
-            return false;
-          });
-          if (!competing && staleLock(lock)) {
-            const retired = claim + '.retired';
+  const prefix = name.replace('.lock', '-reclaimer-');
+  const claimPath = () => childPath(dir, prefix + process.pid + '-' + createRunId());
+  let fd: number;
+  try {
+    fd = fs.openSync(lock, exclusive, 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    const staleOwner = staleLock(lock);
+    if (staleOwner) {
+      // A unique claim identifies its owner even if it dies before writing.
+      // Competing reclaimers yield, then recheck the lock under their claim.
+      const claim = claimPath();
+      fs.writeFileSync(claim, '', { flag: 'wx' });
+      try {
+        const competing = fs.readdirSync(dir).some((name) => {
+          const m = name.startsWith(prefix) && /^(\d+)-[\da-f-]+$/.exec(name.slice(prefix.length));
+          if (!m || name === path.basename(claim)) return false;
+          if (!ownerGone(Number(m[1]))) return true;
+          fs.rmSync(childPath(dir, name), { force: true });
+          return false;
+        });
+        if (!competing && staleLock(lock) === staleOwner) {
+          const retired = claim + '.retired';
+          try {
             fs.renameSync(lock, retired);
-            fs.unlinkSync(retired);
+          } catch (err) {
+            if (['EPERM', 'EBUSY', 'ENOENT'].includes((err as NodeJS.ErrnoException).code ?? '')) return;
+            throw err;
           }
-        } finally {
-          fs.unlinkSync(claim);
+          fs.unlinkSync(retired);
+        }
+      } finally {
+        fs.unlinkSync(claim);
+      }
+    }
+    return;
+  }
+  const owner = { pid: process.pid, createdAt: Date.now(), nonce: createRunId() };
+  const released = JSON.stringify({ ...owner, released: true });
+  const unlinking = JSON.stringify({ ...owner, released: true, unlinking: true });
+  let recoveryFd: number;
+  try {
+    fs.writeFileSync(fd, JSON.stringify(owner).padEnd(unlinking.length));
+    // Keep a handle to this inode so a failed unlink can be handed off without allocating a file.
+    recoveryFd = fs.openSync(lock, 'r+');
+  } catch (err) {
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+    throw err;
+  }
+  leftoverLocks.delete(lock);
+  return () => {
+    try {
+      try {
+        fs.ftruncateSync(fd, 0);
+        fs.writeSync(fd, unlinking, 0, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      for (let attempt = 0; ; attempt++) {
+        try {
+          fs.unlinkSync(lock);
+          return;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') return;
+          if (attempt >= 4 || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+          Atomics.wait(waiter, 0, 0, 50);
         }
       }
-      Atomics.wait(waiter, 0, 0, 50);
-      continue;
-    }
-    try {
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
     } catch (err) {
-      fs.closeSync(fd);
-      fs.unlinkSync(lock);
+      leftoverLocks.set(lock, owner.nonce);
+      // After the last unlink attempt it is safe for another live process to reclaim the name.
+      fs.writeSync(recoveryFd, released.padEnd(unlinking.length), 0, 'utf8');
       throw err;
+    } finally {
+      fs.closeSync(recoveryFd);
     }
-    return () => {
-      fs.closeSync(fd);
-      fs.unlinkSync(lock);
-    };
+  };
+}
+function acquireLock(dir: string) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const release = tryAcquireLock(dir, '.baseline.lock');
+    if (release) return release;
+    if (Date.now() >= deadline) throw new Error('Could not acquire baseline lock: ' + dir);
+    Atomics.wait(waiter, 0, 0, 50);
+  }
+}
+export async function withArchiveLock<T>(home: string, operation: () => Promise<T>, signal?: AbortSignal) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    signal?.throwIfAborted();
+    const release = tryAcquireLock(home, '.archive.lock');
+    if (release) {
+      try {
+        return await operation();
+      } finally {
+        // The released archive lock itself is the retry marker for the next archiver.
+        attemptCleanup(release);
+      }
+    }
+    if (Date.now() >= deadline) throw new Error('Could not acquire archive lock: ' + home);
+    await delay(50, undefined, { signal });
   }
 }
 
-export function publishBaseline(home: string, populate: (stage: string) => void): string {
+interface ArchiveCleanup {
+  change_id: string;
+  final_round: number;
+  artifact_dir?: string;
+}
+interface CleanupPending {
+  temps: string[];
+  archives: ArchiveCleanup[];
+}
+function pendingCleanup(baseline: string): CleanupPending {
+  const file = childPath(baseline, 'cleanup_pending.json');
+  return fs.existsSync(file) ? readJson<CleanupPending>(file) : { temps: [], archives: [] };
+}
+function archiveRecord(home: string, changeId: string) {
+  return childPath(childPath(childPath(home, 'changes'), changeId), 'archive_result.json');
+}
+function committedResult(baseline: string, receipt: PublishReceipt, removed: string[]): ArchiveResult {
+  return {
+    baseline_dir: baseline,
+    receipt,
+    removed_rounds: removed,
+    manifest: readJson<EvidenceManifest>(childPath(baseline, 'evidence_manifest.json')),
+  };
+}
+function preserveReceipt(home: string, removed: string[] = []) {
+  const baseline = childPath(home, 'baseline');
+  const receipt = baselineReceipt(baseline);
+  if (!receipt || receipt.final_round === 0) return;
+  const record = archiveRecord(home, receipt.change_id);
+  const change = path.dirname(record), snapshot = childPath(change, 'archived_baseline');
+  if (!fs.existsSync(snapshot)) {
+    const temp = fs.mkdtempSync(path.join(change, '.archived-'));
+    try {
+      fs.cpSync(baseline, temp, { recursive: true, filter: (src) => {
+        assertUnlinked(src);
+        return path.relative(baseline, src) !== 'cleanup_pending.json';
+      } });
+      fs.renameSync(temp, snapshot);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  }
+  const prior = fs.existsSync(record) ? readJson<ArchiveResult>(record) : undefined;
+  if (prior?.baseline_dir !== snapshot)
+    writeJsonAtomic(record, committedResult(snapshot, receipt, prior?.removed_rounds ?? removed));
+}
+// The stage carries its cleanup intent across the commit rename. A failed
+// operation leaves that intent on disk, including after process interruption.
+function completeCleanup(home: string, removed: string[] = []) {
+  const baseline = childPath(home, 'baseline');
+  const file = childPath(baseline, 'cleanup_pending.json');
+  if (!fs.existsSync(file)) return;
+  const pending = pendingCleanup(baseline);
+  fs.rmSync(childPath(home, 'old'), { recursive: true, force: true });
+  for (const temp of pending.temps) {
+    if (!/^tmp-[\w-]+$/.test(temp)) throw new Error('Invalid publish staging directory');
+    const dir = childPath(home, temp);
+    if (fs.existsSync(dir)) fs.rmdirSync(dir);
+  }
+  for (const job of pending.archives) pruneArchivedRounds(home, job, removed);
+  preserveReceipt(home, removed);
+  fs.unlinkSync(file);
+}
+function attemptCleanup(operation: () => void) {
+  try {
+    operation();
+  } catch {
+    // The cleanup journal survives for the next lock holder.
+  }
+}
+function recoverBaseline(home: string) {
+  const baseline = childPath(home, 'baseline'), old = childPath(home, 'old');
+  if (fs.existsSync(baseline)) return baseline;
+  if (fs.existsSync(old)) {
+    fs.renameSync(old, baseline);
+  } else {
+    for (const entry of fs.readdirSync(home, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.name.startsWith('tmp') || !entry.isDirectory()) continue;
+      const backup = childPath(childPath(home, entry.name), 'old');
+      if (fs.statSync(backup, { throwIfNoEntry: false })?.isDirectory()) {
+        fs.renameSync(backup, baseline);
+        break;
+      }
+    }
+  }
+  return baseline;
+}
+export function inspectBaseline(home: string, changeId?: string) {
+  const release = acquireLock(home);
+  try {
+    const baseline = recoverBaseline(home);
+    if (changeId) attemptCleanup(() => completeCleanup(home));
+    const current = baselineReceipt(baseline);
+    const file = changeId && archiveRecord(home, changeId);
+    const matching = current && current.change_id === changeId && current.final_round > 0 ? current : undefined;
+    if (matching) attemptCleanup(() => preserveReceipt(home));
+    const archived = file && fs.existsSync(file) ? readJson<ArchiveResult>(file)
+      : matching ? committedResult(baseline, matching, []) : undefined;
+    if (archived && archived.baseline_dir === baseline && archived.receipt.generation !== current?.generation)
+      throw new Error('Historical baseline snapshot unavailable for ' + changeId);
+    return { generation: current?.generation ?? 0, archived };
+  } finally {
+    attemptCleanup(release);
+  }
+}
+export function publishBaseline(
+  home: string,
+  populate: (stage: string) => void,
+  cleanup?: ArchiveCleanup,
+  removed?: string[],
+): string {
   home = assertUnlinked(home);
   fs.mkdirSync(home, { recursive: true });
   const release = acquireLock(home);
+  let committed = false;
   try {
-    const baseline = childPath(home, 'baseline'),
-      old = childPath(home, 'old');
-    if (!fs.existsSync(baseline)) {
-      if (fs.existsSync(old)) fs.renameSync(old, baseline);
-      else
-        for (const entry of fs
-          .readdirSync(home, { withFileTypes: true })
-          .sort((a, b) => (a.name < b.name ? -1 : 1))) {
-          if (!entry.name.startsWith('tmp') || !entry.isDirectory()) continue;
-          const backup = childPath(childPath(home, entry.name), 'old');
-          if (fs.statSync(backup, { throwIfNoEntry: false })?.isDirectory()) {
-            fs.renameSync(backup, baseline);
-            break;
-          }
-        }
-    }
-    fs.rmSync(old, { recursive: true, force: true });
+    const baseline = recoverBaseline(home), old = childPath(home, 'old');
+    attemptCleanup(() => completeCleanup(home));
+    // Keep a displaced receipt recoverable even if its publisher died just after the swap.
+    preserveReceipt(home);
+    if (fs.existsSync(old)) fs.rmSync(old, { recursive: true });
     const temp = fs.mkdtempSync(path.join(home, 'tmp-')),
       stage = childPath(temp, 'new');
     try {
@@ -525,26 +748,36 @@ export function publishBaseline(home: string, populate: (stage: string) => void)
         });
       else fs.mkdirSync(stage);
       populate(stage);
+      const pending = pendingCleanup(stage);
+      pending.temps.push(path.basename(temp));
+      if (cleanup) pending.archives.push(cleanup);
+      writeJsonAtomic(childPath(stage, 'cleanup_pending.json'), pending);
       if (fs.existsSync(baseline)) fs.renameSync(baseline, old);
       try {
         fs.renameSync(stage, baseline);
+        committed = true;
       } catch (err) {
         if (fs.existsSync(old)) fs.renameSync(old, baseline);
         throw err;
       }
-      fs.rmSync(old, { recursive: true, force: true });
+      attemptCleanup(() => completeCleanup(home, removed));
     } finally {
-      fs.rmSync(temp, { recursive: true, force: true });
+      if (!committed) fs.rmSync(temp, { recursive: true, force: true });
     }
     return baseline;
   } finally {
-    release();
+    if (committed) attemptCleanup(release);
+    else release();
   }
 }
 export interface SpotReceipt {
   round_index: number;
   run_id?: string;
   verified_at: string;
+  artifact_dirs?: string[];
+  workspace_sha?: string;
+  head?: string;
+  fixture_paths?: string[];
   screens: Record<string, { path: string; sha256: string; before_sha256: string }>;
 }
 
@@ -598,7 +831,8 @@ export function auditedEvidence(final: string, projectRoot: string) {
     throw new Error('Scorecard differs from the completed audit');
   if (state && 'screen_hashes' in state && !isDeepStrictEqual(state.screen_hashes, cache.screen_hashes))
     throw new Error('Verdict cache differs from the completed audit');
-  const manifest = loadManifest(childPath(final, 'evidence_manifest.json'), [projectRoot]);
+  const probeFiles = new Set<string>();
+  const manifest = loadManifest(childPath(final, 'evidence_manifest.json'), [projectRoot], probeFiles);
   const sorted = (ids: string[]) => JSON.stringify(ids.sort());
   const ids = sorted(manifest.screens.map((s) => s.screen_id));
   if (
@@ -645,18 +879,44 @@ export function auditedEvidence(final: string, projectRoot: string) {
     if (!screens.length || !screens.every((id) => verified.has(id)))
       throw new Error('Unresolved blocker: ' + reason);
   }
-  return { manifest, expected };
+  const probe_hashes = Object.fromEntries([...probeFiles].sort().map((p) => [p, sha256Hex(fs.readFileSync(p))]));
+  return { manifest, expected, probe_hashes, run_id: state?.run_id ?? cache.run_id ?? null };
 }
-export function archiveChangeToBaseline(
-  projectRoot: string,
-  changeId: string,
-  finalRoundDir: string,
-  remainingRoadmapMd = '',
-  artifactDir?: string,
-) {
-  const home = homeDir(projectRoot),
-    change = childPath(childPath(home, 'changes'), changeId),
-    rounds = childPath(change, 'rounds');
+export function checkCapturedAnchor(baseline: string, captured?: string) {
+  if (!captured) return;
+  const file = childPath(baseline, 'style_anchor.md');
+  if (!fs.existsSync(file) || sha256Hex(fs.readFileSync(file)) !== captured)
+    throw new Error('Style anchor changed since capture; re-capture first');
+}
+function baselineReceipt(baseline: string): PublishReceipt | undefined {
+  const file = childPath(baseline, 'publish_receipt.json');
+  if (!fs.existsSync(file)) return undefined;
+  const receipt = readJson<PublishReceipt>(file);
+  if (!Number.isSafeInteger(receipt.generation) || receipt.generation < 1)
+    throw new Error('Invalid baseline generation');
+  return receipt;
+}
+export function checkGeneration(current: number, expected: number) {
+  if (current !== expected)
+    throw new Error(`Baseline generation changed: expected ${expected}, found ${current}. Another change published meanwhile.`);
+}
+function numberedRounds(rounds: string) {
+  return fs.readdirSync(rounds, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && /^r[1-9]\d*$/.test(e.name))
+    .map((e) => Number(e.name.slice(1))).sort((a, b) => b - a);
+}
+export function latestCompletedRound(change: string) {
+  const rounds = childPath(change, 'rounds');
+  if (!fs.existsSync(rounds)) return undefined;
+  return numberedRounds(rounds).find((n) => {
+    const dir = childPath(rounds, 'r' + n);
+    const state = childPath(dir, 'round_state.json');
+    return fs.existsSync(state) ? readJson<RoundState>(state).step === 'done'
+      : fs.existsSync(childPath(dir, 'scorecard.json')) && fs.existsSync(childPath(dir, 'verdict_cache.json'));
+  });
+}
+export function validateArchiveRound(change: string, finalRoundDir: string, allowSuperseded = false) {
+  const rounds = childPath(change, 'rounds');
   const final = assertUnlinked(finalRoundDir),
     label = /^r([1-9]\d*)$/i.exec(path.basename(final));
   if (
@@ -666,9 +926,102 @@ export function archiveChangeToBaseline(
   ) {
     throw new Error('Final evidence must be a numbered round in this change');
   }
-  const { manifest, expected } = auditedEvidence(final, projectRoot);
+  const round = Number(label[1]);
+  const latest = latestCompletedRound(change);
+  if (latest !== undefined && latest > round) {
+    if (!allowSuperseded) throw new Error('Final round is superseded by latest completed round r' + latest);
+    const dir = childPath(rounds, 'r' + latest);
+    const card = readJson<Scorecard>(childPath(dir, 'scorecard.json'));
+    if ([card.product_p0, card.fixture_p0, card.unknown_p0].some((n) => n !== 0)
+      || card.blocker_reasons.length || card.blockers?.length)
+      throw new Error('Latest completed round has unresolved P0 issues or blockers');
+    const state = childPath(dir, 'round_state.json');
+    if (fs.existsSync(state) && !isDeepStrictEqual(readJson<RoundState>(state).scorecard, card))
+      throw new Error('Latest scorecard differs from the completed audit');
+  }
+  return round;
+}
+export function archiveDelta(change: string) {
   const delta = readText(childPath(change, 'spec-delta.md')).trim();
+  if (delta.includes('{{')) throw new Error('spec-delta.md contains unresolved placeholders');
+  return delta;
+}
+function artifactManifest(file: string, projectRoot: string, changeId: string, round: number) {
+  if (!fs.existsSync(file)) return undefined;
+  const manifest = readJson<ArtifactManifest>(file);
+  if (manifest.project_root !== projectRoot || manifest.change_id !== changeId || manifest.round !== round)
+    throw new Error('Artifact manifest ownership mismatch: ' + file);
+  return manifest;
+}
+function roundArtifactLocations(dir: string, extra?: string, runId?: string | null) {
+  const state = childPath(dir, 'round_state.json');
+  const captured = fs.existsSync(state) ? readJson<{ artifact_dir?: string }>(state).artifact_dir ?? dir : undefined;
+  const spot = childPath(childPath(dir, 'spot-verify'), 'verified.json');
+  const receipt = fs.existsSync(spot) ? readJson<SpotReceipt>(spot) : undefined;
+  const verified = runId === undefined || receipt?.run_id === runId ? receipt?.artifact_dirs : undefined;
+  const locations: { root: string; kind: ArtifactKind }[] = [];
+  for (const root of new Set([captured, extra])) if (root) locations.push({ root, kind: 'judge' });
+  for (const root of new Set(verified)) locations.push({ root, kind: 'spot' });
+  return locations;
+}
+function pruneArchivedRounds(home: string, job: ArchiveCleanup, removed: string[]) {
+  const rounds = childPath(childPath(childPath(home, 'changes'), job.change_id), 'rounds');
+  const intermediate = numberedRounds(rounds).filter((n) => n < job.final_round);
+  const roots = new Set<string>();
+  for (const n of [job.final_round, ...intermediate]) {
+    for (const { root } of roundArtifactLocations(childPath(rounds, 'r' + n), job.artifact_dir)) roots.add(root);
+  }
+  for (const root of roots) {
+    const project = path.dirname(home);
+    const owner = artifactChangeDir(childPath(root, 'frontbuild-shots'), project, job.change_id);
+    if (!fs.existsSync(owner)) continue;
+    for (const round of numberedRounds(owner)) {
+      if (round >= job.final_round) continue;
+      const dest = childPath(owner, 'r' + round);
+      for (const kind of ['spot', 'judge'] as const) {
+        const file = artifactManifestFile(dest, kind), images = path.dirname(file);
+        const manifest = artifactManifest(file, project, job.change_id, round);
+        for (const entry of manifest?.files ?? []) {
+          const png = childPath(images, entry.path);
+          if (fs.existsSync(png) && sha256Hex(fs.readFileSync(png)) === entry.sha256) fs.unlinkSync(png);
+        }
+        if (manifest) fs.unlinkSync(file);
+        if (fs.existsSync(images) && !fs.readdirSync(images).length) fs.rmdirSync(images);
+      }
+    }
+    if (!fs.readdirSync(owner).length) fs.rmdirSync(owner);
+  }
+  for (const round of intermediate) {
+    const dir = childPath(rounds, 'r' + round);
+    fs.rmSync(dir, { recursive: true });
+    removed.push(dir);
+  }
+}
+export function archiveChangeToBaseline(
+  projectRoot: string,
+  changeId: string,
+  final: string,
+  remainingRoadmapMd?: string,
+  artifactDir?: string,
+  options: { parent_generation?: number; final_gate?: PublishReceipt['final_gate']; allow_superseded?: boolean; style_anchor_sha256?: string } = {},
+): ArchiveResult {
+  const home = homeDir(projectRoot), change = childPath(childPath(home, 'changes'), changeId);
+  const { generation: parent, archived } = inspectBaseline(home, changeId);
+  if (archived) {
+    if (path.relative(childPath(childPath(change, 'rounds'), 'r' + archived.receipt.final_round), final))
+      throw new Error('Change already archived at round ' + archived.receipt.final_round);
+    return archived;
+  }
+  const round = validateArchiveRound(change, final, options.allow_superseded);
+  const { manifest, expected, run_id } = auditedEvidence(final, projectRoot);
+  const delta = archiveDelta(change);
+  const removed: string[] = [];
+  let receipt!: PublishReceipt;
   const baseline = publishBaseline(home, (stage) => {
+    const current = baselineReceipt(stage);
+    const generation = current?.generation ?? 0;
+    checkGeneration(generation, options.parent_generation ?? parent);
+    checkCapturedAnchor(stage, options.style_anchor_sha256);
     const spec = childPath(stage, 'spec.md'),
       prior = fs.existsSync(spec) ? readText(spec) : '';
     const seen = prior
@@ -687,29 +1040,33 @@ export function archiveChangeToBaseline(
           delta
         ).trim() + '\n',
       );
-    writeTextAtomic(childPath(stage, 'remaining_roadmap.md'), remainingRoadmapMd);
-    storeEvidence(stage, manifest);
+    const roadmap = childPath(stage, 'remaining_roadmap.md');
+    if (remainingRoadmapMd !== undefined || !fs.existsSync(roadmap)) writeTextAtomic(roadmap, remainingRoadmapMd ?? '');
+    storeEvidence(stage, manifest, projectRoot);
     for (const s of manifest.screens)
       if (sha256Hex(fs.readFileSync(path.resolve(stage, s.path))) !== expected[s.screen_id])
         throw new Error('Archived evidence changed during publication: ' + s.screen_id);
-  });
-  const removed: string[] = [];
-  const roots = [rounds];
-  if (artifactDir) roots.push(childPath(artifactDir, 'frontbuild-shots'));
-  for (const root of roots) {
-    if (!fs.existsSync(root)) continue;
-    for (const entry of fs
-      .readdirSync(root, { withFileTypes: true })
-      .sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      const match = /^r([1-9]\d*)$/i.exec(entry.name);
-      if (match && Number(match[1]) < Number(label[1]) && entry.isDirectory()) {
-        const folder = childPath(root, entry.name);
-        fs.rmSync(folder, { recursive: true });
-        removed.push(folder);
+    receipt = {
+      generation: generation + 1, parent_generation: generation, change_id: changeId, run_id,
+      final_round: round, final_gate: options.final_gate ?? null, evidence: expected,
+      artifacts: [],
+    };
+    for (const { root, kind } of roundArtifactLocations(final, artifactDir, run_id)) {
+      const project = path.dirname(home);
+      const dest = artifactRoundDir(root, project, changeId, round);
+      const manifestFile = artifactManifestFile(dest, kind);
+      const artifacts = artifactManifest(manifestFile, project, changeId, round);
+      if (!artifacts) throw new Error('Missing required ' + path.basename(manifestFile) + ' in ' + dest);
+      if (artifacts.run_id !== run_id) throw new Error('Artifact manifest run_id mismatch');
+      for (const entry of artifacts.files) {
+        const file = childPath(path.dirname(manifestFile), entry.path);
+        if (sha256Hex(fs.readFileSync(file)) !== entry.sha256) throw new Error('Archived artifact changed: ' + file);
+        receipt.artifacts.push({ path: file, sha256: entry.sha256 });
       }
     }
-  }
-  return { baseline_dir: baseline, manifest, removed_rounds: removed };
+    writeJsonAtomic(childPath(stage, 'publish_receipt.json'), receipt);
+  }, { change_id: changeId, final_round: round, artifact_dir: artifactDir }, removed);
+  return { baseline_dir: baseline, manifest, removed_rounds: removed, receipt };
 }
 export function importLegacyBaseline(
   projectRoot: string,
@@ -725,15 +1082,23 @@ export function importLegacyBaseline(
     lint = lintStyleAnchor(text, styleAnchorPath);
   if (!lint.ok) throw new Error('Invalid legacy style anchor: ' + lint.errors.join(', '));
   const manifest = inferredManifest(
-    shotsDir ? walk(shotsDir).filter((p) => /\.png$/i.test(p)) : [],
+    shotsDir ? walk(assertUnlinked(shotsDir), Infinity, ignored, false, shotsDir).filter((p) => /\.png$/i.test(p)) : [],
     'legacy',
+    'legacy',
+    shotsDir ?? undefined,
   );
   const baseline = publishBaseline(homeDir(projectRoot), (stage) => {
+    const parent = baselineReceipt(stage)?.generation ?? 0;
     writeTextAtomic(childPath(stage, 'style_anchor.md'), text);
     if (baselineDocPath) writeBytesAtomic(childPath(stage, 'spec.md'), fs.readFileSync(baselineDocPath));
     if (roadmapDocPath)
       writeBytesAtomic(childPath(stage, 'remaining_roadmap.md'), fs.readFileSync(roadmapDocPath));
-    storeEvidence(stage, manifest);
+    storeEvidence(stage, manifest, shotsDir ?? projectRoot);
+    writeJsonAtomic(childPath(stage, 'publish_receipt.json'), {
+      generation: parent + 1, parent_generation: parent, change_id: 'legacy-import', run_id: null,
+      final_round: 0, final_gate: null, artifacts: [],
+      evidence: Object.fromEntries(manifest.screens.map((s) => [s.screen_id, sha256Hex(fs.readFileSync(path.join(stage, s.path)))])),
+    } satisfies PublishReceipt);
   });
   const profile = initProjectProfile(projectRoot, fastGateCmds, finalGateCmds, redlines);
   return { baseline_dir: baseline, manifest, anchor_lint: lint, profile };

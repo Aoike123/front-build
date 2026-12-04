@@ -10,9 +10,9 @@ import {
   writeTextAtomic,
 } from '../engine/fs-utils.js';
 import { sanitizeFactsForBlindP1, scrubAnchorPreserveLines } from '../engine/anchor-lint.js';
-import { captureWorkspaceSnapshot } from '../engine/spec-baseline.js';
+import { captureWorkspaceSnapshot, generatedProjectPaths } from '../engine/spec-baseline.js';
 import { computeRoundScore, computePruningPlan } from '../engine/scoring.js';
-import { generateAuditReport, generateRoundReport, nextRoundAction } from '../engine/report-gen.js';
+import { artifactChangeDir, artifactRoundDir, generateAuditReport, generateRoundReport, nextRoundAction, stageImagesToArtifact } from '../engine/report-gen.js';
 import { resolveCatalog } from '../engine/i18n.js';
 import {
   blindScreens,
@@ -155,7 +155,7 @@ export function judge(input: FrontbuildJudgeInput) {
         const ids = d.screen_ids.filter((id) => cached.has(id));
         if (ids.length) defects.push({ ...d, screen_ids: ids });
       }
-    const history = [];
+    const history: (Scorecard & { round_index: number })[] = [];
     for (let i = 1; i < state.round_index; i++) {
       const p = childPath(roundDir(session, i), 'scorecard.json');
       if (fs.existsSync(p)) history.push({ ...readJson<Scorecard>(p), round_index: i });
@@ -192,6 +192,9 @@ export function judge(input: FrontbuildJudgeInput) {
     }
     const next = nextRoundAction(card, session.mode, session.auto, state.round_index, session.max_rounds);
     const contract = {
+      project_root: root,
+      change_id: session.change_id,
+      run_id: state.run_id,
       round_index: state.round_index,
       max_rounds: session.max_rounds,
       locale: session.locale,
@@ -201,7 +204,15 @@ export function judge(input: FrontbuildJudgeInput) {
       style_anchor_summary: summarizeAnchor(state.anchor, session.locale),
     };
     const audit = generateAuditReport(card, contract, skillRoot, state.diff, plan);
-    const report = generateRoundReport(
+    const { screens, filmstrips = [], flow_shots = [] } = state.manifest;
+    state.artifact_dir ??= dir;
+    const staged = stageImagesToArtifact(
+      [...screens.map((screen) => screen.path), ...filmstrips, ...flow_shots],
+      state.artifact_dir,
+      { project_root: root, change_id: session.change_id, run_id: state.run_id, round: state.round_index },
+      dir,
+    );
+    const render = (reportDir: string) => generateRoundReport(
       card,
       state.manifest,
       contract,
@@ -210,18 +221,26 @@ export function judge(input: FrontbuildJudgeInput) {
       state.diff,
       plan,
       history,
-      dir,
+      reportDir,
+      staged,
     );
+    const report = render(dir);
+    const artifactDir = path.relative(state.artifact_dir, dir) ? artifactChangeDir(state.artifact_dir, root, session.change_id) : dir;
     const reportPath = childPath(dir, 'report.md'),
-      artifact = childPath(state.artifact_dir, 'frontbuild-r' + state.round_index + '.md');
+      artifact = childPath(artifactDir, 'frontbuild-r' + state.round_index + '.md');
     const auditPath = childPath(dir, 'audit.md');
     const auditName = 'frontbuild-r' + state.round_index + '.audit.md';
     writeTextAtomic(auditPath, audit);
-    writeTextAtomic(childPath(state.artifact_dir, auditName), audit);
+    writeTextAtomic(childPath(artifactDir, auditName), audit);
     // Both copies of the main report link to the named appendix in their own directory.
-    if (path.relative(state.artifact_dir, dir)) writeTextAtomic(childPath(dir, auditName), audit);
+    if (path.relative(artifactDir, dir)) writeTextAtomic(childPath(dir, auditName), audit);
     writeTextAtomic(reportPath, report);
-    writeTextAtomic(artifact, report);
+    writeTextAtomic(artifact, artifactDir === dir ? report : render(artifactDir));
+    state.generated_paths = generatedProjectPaths(root, [
+      reportPath, auditPath, childPath(dir, auditName), artifact, childPath(artifactDir, auditName),
+      ...Object.values(staged),
+      childPath(artifactRoundDir(state.artifact_dir, root, session.change_id, state.round_index), 'artifact_manifest.json'),
+    ], state.generated_paths);
     const cache: VerdictCache = {
       run_id: state.run_id,
       style_anchor_sha256: state.style_anchor_sha256,

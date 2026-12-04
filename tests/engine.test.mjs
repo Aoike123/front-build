@@ -31,6 +31,7 @@ import {
   importLegacyBaseline,
   inferredManifest,
   publishBaseline,
+  withArchiveLock,
   detectProjectTier,
   createChange,
   archiveChangeToBaseline,
@@ -435,6 +436,99 @@ test('dead JSON lock owners recover even with a legacy recovery marker', (t) => 
     assert.ok(owner.createdAt > 0);
   });
   assert.equal(fs.existsSync(lock), false);
+});
+
+test('archive lock times out without replacing a live owner', async (t) => {
+  const dir = temp(t), lock = path.join(dir, '.archive.lock');
+  const owner = { pid: process.pid, nonce: 'live', createdAt: Date.now() };
+  writeJsonAtomic(lock, owner);
+  let now = owner.createdAt;
+  t.mock.method(Date, 'now', () => (now += 5001));
+  await assert.rejects(withArchiveLock(dir, () => assert.fail('entered locked archive')), /Could not acquire archive lock/);
+  assert.deepEqual(readJson(lock), owner);
+});
+
+test('committed baseline survives cleanup failure and reclaims its own unreleased lock', (t) => {
+  const home = temp(t);
+  const publish = (value) => publishBaseline(home, (stage) => writeTextAtomic(path.join(stage, 'spec.md'), value));
+  publish('first');
+  const remove = fs.rmSync, unlink = fs.unlinkSync, write = fs.writeFileSync;
+  const old = path.join(home, 'old'), lock = path.join(home, '.baseline.lock');
+  const busy = () => Object.assign(new Error('busy'), { code: 'EPERM' });
+  let attempts = 0;
+  let full = false, attemptedSidecar = false;
+  try {
+    fs.rmSync = (p, opts) => {
+      if (p === old && fs.existsSync(old)) { full = true; throw busy(); }
+      return remove(p, opts);
+    };
+    fs.writeFileSync = (p, ...args) => {
+      if (full && typeof p !== 'number' && !fs.existsSync(p)) {
+        attemptedSidecar = true;
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }
+      return write(p, ...args);
+    };
+    fs.unlinkSync = (p) => {
+      if (p === lock) { attempts++; throw busy(); }
+      return unlink(p);
+    };
+    publish('second');
+  } finally {
+    fs.rmSync = remove;
+    fs.unlinkSync = unlink;
+    fs.writeFileSync = write;
+  }
+  assert.ok(full);
+  assert.equal(attemptedSidecar, false);
+  assert.ok(attempts >= 2 && attempts <= 6);
+  assert.ok(readJson(lock).nonce);
+  const released = readJson(lock);
+  assert.equal(released.released, true);
+  const baseline = path.join(home, 'baseline');
+  assert.equal(fs.readFileSync(path.join(baseline, 'spec.md'), 'utf8'), 'second');
+  assert.ok(fs.existsSync(path.join(baseline, 'cleanup_pending.json')));
+  const moduleUrl = new URL('../dist/engine/spec-baseline.js', import.meta.url).href;
+  execFileSync(process.execPath, ['--input-type=module', '-e',
+    'const {publishBaseline} = await import(process.argv[1]); publishBaseline(process.argv[2], () => {});',
+    moduleUrl, home], { timeout: 10000 });
+  assert.equal(fs.existsSync(lock), false);
+  // Simulate losing the on-disk release flag while the original process still remembers its nonce.
+  delete released.released;
+  writeJsonAtomic(lock, released);
+  publish('third');
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(path.join(baseline, 'cleanup_pending.json')), false);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('legacy shots reject escaping junctions and motion reports require staged PNGs', (t) => {
+  const root = temp(t), outside = temp(t);
+  const shots = path.join(root, 'shots');
+  fs.mkdirSync(shots);
+  fs.writeFileSync(path.join(outside, 's.png'), pixels().bytes);
+  const escape = path.join(shots, 'escape');
+  try {
+    fs.symlinkSync(outside, escape, 'junction');
+  } catch (err) {
+    if (err.code !== 'EPERM') throw err;
+    fs.mkdirSync(escape);
+    fs.copyFileSync(path.join(outside, 's.png'), path.join(escape, 's.png'));
+    const realpath = fs.realpathSync.native;
+    t.mock.method(fs.realpathSync, 'native', (p) => {
+      if (p === escape || p.startsWith(escape + path.sep)) return path.join(outside, path.relative(escape, p));
+      return realpath(p);
+    });
+  }
+  const linked = path.join(shots, 'escape/s.png');
+  const anchor = path.join(root, 'anchor.md');
+  fs.writeFileSync(anchor, 'Quiet colors.');
+  assert.throws(() => importLegacyBaseline(root, anchor, undefined, undefined, shots), /outside|linked/i);
+  assert.throws(() => inferredManifest([linked], 'legacy', 'legacy', shots), /outside|linked/i);
+  assert.throws(() => copyImages([linked], path.join(root, 'dest'), shots), /outside|linked/i);
+  const motion_report = path.join(root, 'motion.json');
+  writeJsonAtomic(motion_report, { probes: [{ frames: ['missing.png'] }] });
+  assert.throws(() => copyProbeReports({ motion_report }, root, {}), /staged/i);
 });
 
 test('nested gitlink content changes invalidate the parent dirty snapshot', (t) => {

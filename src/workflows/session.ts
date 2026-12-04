@@ -13,6 +13,7 @@ import {
   detectProjectTier,
   initProjectProfile,
   createChange,
+  inspectBaseline,
   importLegacyBaseline,
 } from '../engine/spec-baseline.js';
 import { normalizeWeights } from '../engine/scoring.js';
@@ -69,6 +70,17 @@ export function roundDir(state: SessionState, index = state.round_index) {
 }
 export function saveSession(state: SessionState) {
   writeJsonAtomic(childPath(changeDir(state), 'session.json'), state);
+}
+export function checkpointArchivedRound(state: SessionState, round: number) {
+  if (state.archived_round === round) return true;
+  state.archived_round = round;
+  try {
+    saveSession(state);
+    return true;
+  } catch {
+    // The publish receipt remains authoritative while the session checkpoint is unwritable.
+    return false;
+  }
 }
 export function workRound(state: SessionState, explicit?: number) {
   if (explicit !== undefined) return positive(explicit, 'round_index');
@@ -130,6 +142,14 @@ export function session(input: FrontbuildSessionInput) {
   if (input.action === 'status' || (input.action === 'start' && input.mode === 'resume')) {
     const resume = input.action === 'start';
     const state = resume ? readStoredSession(input) : sessionState(input);
+    if (state.archived_round === undefined) {
+      const { archived } = inspectBaseline(home, state.change_id);
+      if (archived) {
+        state.locale ??= (resume ? input.locale : undefined) ?? 'en';
+        const saved = checkpointArchivedRound(state, archived.receipt.final_round);
+        return { session: state, next_action: 'stop', ...(saved ? {} : { cleanup_pending: ['session_save_pending'] }) };
+      }
+    }
     if (resume && state.locale === undefined) {
       state.locale = input.locale ?? 'en';
       saveSession(state);
@@ -194,8 +214,10 @@ export function session(input: FrontbuildSessionInput) {
     const localized = base + '.' + catalog + '.template.md';
     return fs.readFileSync(catalog !== 'en' && fs.existsSync(localized) ? localized : base + '.template.md', 'utf8');
   }
+  const parentGeneration = inspectBaseline(home).generation;
   createChange(root, id, template('proposal'), template('spec_delta'), template('tasks'));
   const state: SessionState = {
+    parent_generation: parentGeneration,
     locale,
     project_root: root,
     change_id: id,

@@ -12,58 +12,121 @@ import {
 } from '../engine/fs-utils.js';
 import { loadManifest, SCREEN_ID_RE } from '../engine/manifest.js';
 import { checkPngSanity, diffPngPair } from '../engine/pixel-diff.js';
-import { generateSpotVerifyReport } from '../engine/report-gen.js';
+import { artifactChangeDir, generateSpotVerifyReport } from '../engine/report-gen.js';
 import {
   archiveChangeToBaseline,
+  archiveDelta,
+  inspectBaseline,
+  checkGeneration,
+  checkCapturedAnchor,
+  latestCompletedRound,
+  validateArchiveRound,
+  withArchiveLock,
   auditedEvidence,
   captureWorkspaceSnapshot,
+  generatedProjectPaths,
+  spotOutputSnapshot,
+  workspaceSha,
   captureDirtySnapshot,
   verifyDirtyProtection,
   type SpotReceipt,
 } from '../engine/spec-baseline.js';
-import { sessionState, roundDir, inProject, saveSession } from './session.js';
-import { formatLaneCommands, byId, revision } from './capture.js';
-import type { FrontbuildFinishInput, RoundState } from './types.js';
+import { sessionState, changeDir, checkpointArchivedRound, projectHome, roundDir, inProject, saveSession } from './session.js';
+import { formatLaneCommands, byId, revision, type AuditRound } from './capture.js';
+import type { ArchiveResult, FrontbuildFinishInput, PublishReceipt, RoundState, SessionState } from './types.js';
 
-export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal) {
+function finishCommittedArchive(session: SessionState, archived: ArchiveResult) {
+  const saved = checkpointArchivedRound(session, archived.receipt.final_round);
+  return { ...archived, next_action: 'stop', ...(saved ? {} : { cleanup_pending: ['session_save_pending'] }) };
+}
+
+function verifiedWorkspaceSha(workspace: string[], generated: string[] = [], fixturePaths: string[] = []) {
+  // Raw fixture outputs are allowed to change during spot capture, then bound to that verification.
+  const fixtures = new Set(fixturePaths);
+  return workspaceSha(workspace, generated.filter((p) => !fixtures.has(p)));
+}
+
+async function archive(input: Extract<FrontbuildFinishInput, { action: 'archive' }>, signal?: AbortSignal) {
   const session = sessionState(input),
     root = session.project_root;
-  if (input.action === 'archive') {
-    const final = input.final_round_dir ? inProject(root, input.final_round_dir) : roundDir(session);
-    if (input.run_final_gate) {
-      const audit = auditedEvidence(final, root);
-      const dirty = captureDirtySnapshot(root);
-      const workspace = captureWorkspaceSnapshot(root);
-      const head = revision(root);
-      const protectedFiles = session.profile.dirty_baseline_snapshot;
-      if (!verifyDirtyProtection(root, protectedFiles, null, dirty).ok)
-        throw new Error('Protected files changed before final gate');
-      try {
-        for (const cmd of session.profile.final_gate_cmds) await runCommand(cmd, root, { signal });
-      } finally {
-        const after = captureDirtySnapshot(root);
-        if (
-          !verifyDirtyProtection(root, protectedFiles, null, after).ok ||
-          !verifyDirtyProtection(root, dirty, [], after).ok ||
-          head !== revision(root) ||
-          JSON.stringify(workspace) !== JSON.stringify(captureWorkspaceSnapshot(root))
-        )
-          throw new Error('Final gate modified workspace files');
-      }
-      if (JSON.stringify(audit) !== JSON.stringify(auditedEvidence(final, root)))
-        throw new Error('Final gate changed audited evidence');
-    }
-    const archived = archiveChangeToBaseline(
-      root,
-      session.change_id,
-      final,
-      input.remaining_roadmap_md,
-      input.artifact_dir ? path.resolve(root, input.artifact_dir) : undefined,
-    );
-    session.archived_round = Number(path.basename(final).slice(1));
-    saveSession(session);
-    return { ...archived, next_action: 'stop' };
+  const change = changeDir(session);
+  const { generation, archived: committed } = inspectBaseline(projectHome(root), session.change_id);
+  const archivedRound = session.archived_round ?? committed?.receipt.final_round;
+  const final = input.final_round_dir ? inProject(root, input.final_round_dir)
+    : roundDir(session, archivedRound ?? latestCompletedRound(change));
+  if (archivedRound !== undefined) {
+    if (path.relative(roundDir(session, archivedRound), final))
+      throw new Error('Change already archived at round ' + archivedRound);
+    if (committed?.receipt.final_round !== archivedRound) throw new Error('Archived change has no stored publish receipt');
+    return finishCommittedArchive(session, committed);
   }
+  if (session.parent_generation === undefined) {
+    session.parent_generation = generation;
+    saveSession(session);
+  }
+  checkGeneration(generation, session.parent_generation);
+  const finalRound = validateArchiveRound(change, final, input.allow_superseded);
+  const cmds = session.profile.final_gate_cmds;
+  if (cmds.length && input.run_final_gate === false) throw new Error('Configured final gate commands are mandatory');
+  const audit = auditedEvidence(final, root);
+  archiveDelta(change);
+  const state = readJson<AuditRound>(childPath(final, 'round_state.json'));
+  checkCapturedAnchor(childPath(projectHome(root), 'baseline'), state.style_anchor_sha256);
+  const workspace = captureWorkspaceSnapshot(root);
+  const head = revision(root);
+  const currentSha = workspaceSha(workspace, state.generated_paths);
+  const verifiedFile = childPath(childPath(final, 'spot-verify'), 'verified.json');
+  const verified = fs.existsSync(verifiedFile) ? readJson<SpotReceipt>(verifiedFile) : undefined;
+  if (verified?.run_id === state.run_id && verified.round_index === finalRound &&
+      (verified.head !== head || verified.workspace_sha !== verifiedWorkspaceSha(workspace, state.generated_paths, verified.fixture_paths)))
+    throw new Error('Workspace changed since spot verification; verify again');
+  const captured = state.capture_workspace_snapshot;
+  if (state.capture_head !== head || (captured && workspaceSha(captured) !== state.capture_workspace_sha) ||
+      currentSha !== (captured ? workspaceSha(captured, state.generated_paths) : state.capture_workspace_sha))
+    throw new Error('Workspace changed since capture; re-capture first');
+  let gate: PublishReceipt['final_gate'] = null;
+  if (cmds.length) {
+    const dirty = captureDirtySnapshot(root);
+    const protectedFiles = session.profile.dirty_baseline_snapshot;
+    if (!verifyDirtyProtection(root, protectedFiles, null, dirty).ok)
+      throw new Error('Protected files changed before final gate');
+    try {
+      for (const cmd of cmds) await runCommand(cmd, root, { signal });
+    } finally {
+      const after = captureDirtySnapshot(root);
+      if (
+        !verifyDirtyProtection(root, protectedFiles, null, after).ok ||
+        !verifyDirtyProtection(root, dirty, [], after).ok ||
+        head !== revision(root) ||
+        JSON.stringify(workspace) !== JSON.stringify(captureWorkspaceSnapshot(root))
+      )
+        throw new Error('Final gate modified workspace files');
+    }
+    let afterGate;
+    try {
+      afterGate = auditedEvidence(final, root);
+    } catch (cause) {
+      throw new Error('Final gate changed audited evidence', { cause });
+    }
+    if (JSON.stringify(audit) !== JSON.stringify(afterGate))
+      throw new Error('Final gate changed audited evidence');
+    gate = { cmds, passed_at: new Date().toISOString() };
+  }
+  const archived = archiveChangeToBaseline(
+    root,
+    session.change_id,
+    final,
+    input.remaining_roadmap_md,
+    input.artifact_dir ? path.resolve(root, input.artifact_dir) : undefined,
+    { parent_generation: session.parent_generation, allow_superseded: input.allow_superseded,
+      final_gate: gate, style_anchor_sha256: state.style_anchor_sha256 },
+  );
+  return finishCommittedArchive(session, archived);
+}
+export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal) {
+  if (input.action === 'archive')
+    return withArchiveLock(projectHome(input.project_root), () => archive(input, signal), signal);
+  const session = sessionState(input), root = session.project_root;
   const selected = [...new Set(input.screen_ids)];
   if (!selected.length || selected.some((s) => !SCREEN_ID_RE.test(s)))
     throw new Error('Invalid screen IDs for --only');
@@ -76,7 +139,8 @@ export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal)
   const afterPath = input.after_manifest
     ? inProject(root, input.after_manifest)
     : childPath(dest, 'evidence_manifest.json');
-  const before = byId(loadManifest(beforePath, [root]));
+  const beforeManifest = loadManifest(beforePath, [root]);
+  const before = byId(beforeManifest);
   const pairs = selected.map((id, i) => {
     if (!Object.hasOwn(before, id)) throw new Error('Missing before screen: ' + id);
     const p = childPath(dest, 'before-' + i + '.png');
@@ -118,13 +182,23 @@ export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal)
     )
   )
     throw new Error('Spot verification requires a capture_cmd or fixture supporting --only');
-  const cmds = formatLaneCommands(entries, ['P1', 'P2'], dest, true, selected, []);
+  const cmds = formatLaneCommands(entries, session.panels, dest, true, selected, []);
   if (!cmds.length) throw new Error('Missing spot capture command');
+  const artifact = input.artifact_dir ? path.resolve(root, input.artifact_dir) : dest;
+  const reportDir = input.artifact_dir ? childPath(artifactChangeDir(artifact, root, session.change_id), 'spot-verify') : dest;
+  const sourceFiles = new Set(beforeManifest.screens.flatMap((s) => s.source_paths ?? []).map((p) => path.resolve(root, p)));
+  const manifestDir = path.dirname(afterPath);
+  const previousOutputs = spotOutputSnapshot(root, manifestDir, reportDir, sourceFiles);
   for (const cmd of cmds)
     await runCommand(cmd, root, { signal, env: { ...process.env, FRONTBUILD_ROUND_DIR: dest } });
-  const after = loadManifest(afterPath, [root]),
+  const evidenceFiles = new Set([afterPath]);
+  const after = loadManifest(afterPath, [root], evidenceFiles),
     afterMap = byId(after),
     newTime = stat(afterPath);
+  for (const screen of after.screens) evidenceFiles.add(screen.path);
+  const outputSnapshot = spotOutputSnapshot(root, manifestDir, reportDir, sourceFiles, { files: evidenceFiles, run_id: after.run_id, floor });
+  const refreshedOutputs = [...outputSnapshot].filter(([file, stamp]) => previousOutputs.get(file) !== stamp)
+    .map(([file]) => file);
   const newRun = !!after.run_id && after.run_id !== prior?.run_id;
   if (mtime === undefined ? newTime < floor : !newRun && !(newTime >= floor && newTime > mtime))
     throw new Error('Capture did not refresh after manifest');
@@ -141,15 +215,28 @@ export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal)
   }
   sanity(pairs.map((p) => p.after));
   const results = pairs.map((p) => ({ ...p, diff: diffPngPair(p.before, p.after) }));
-  const artifact = input.artifact_dir ? path.resolve(root, input.artifact_dir) : dest;
-  const report = childPath(artifact, 'spot-verify.md');
-  writeTextAtomic(report, generateSpotVerifyReport(results, artifact, session.locale));
-  writeJsonAtomic(childPath(dest, 'pairs.json'), results);
+  const report = childPath(reportDir, 'spot-verify.md');
   const receiptFile = childPath(path.dirname(dest), 'verified.json');
   const stateFile = childPath(dir, 'round_state.json');
-  const run_id = fs.existsSync(stateFile) ? readJson<RoundState>(stateFile).run_id : undefined;
+  const state = fs.existsSync(stateFile) ? readJson<RoundState>(stateFile) : undefined;
+  const run_id = state?.run_id;
   const round_index = Number(path.basename(dir).slice(1));
+  const outputs = [report];
+  writeTextAtomic(report, generateSpotVerifyReport(results, artifact, session.locale, {
+    project_root: root, change_id: session.change_id, run_id: run_id ?? path.basename(dest), round: round_index,
+  }, reportDir, outputs));
+  writeJsonAtomic(childPath(dest, 'pairs.json'), results);
   const priorReceipt = fs.existsSync(receiptFile) ? readJson<SpotReceipt>(receiptFile) : undefined;
+  const raw = [afterPath, ...pairs.map((pair) => afterMap[pair.screen_id]), ...refreshedOutputs];
+  const fixture_paths = generatedProjectPaths(root, raw, priorReceipt?.run_id === run_id ? priorReceipt?.fixture_paths : []);
+  const paths = generatedProjectPaths(root, [...outputs, ...raw], state?.generated_paths);
+  if (state) {
+    state.generated_paths = paths;
+    writeJsonAtomic(stateFile, state);
+  }
+  const head = revision(root), workspace_sha = verifiedWorkspaceSha(captureWorkspaceSnapshot(root), paths, fixture_paths);
+  const sameWorkspace = priorReceipt?.round_index === round_index && priorReceipt.run_id === run_id &&
+    priorReceipt.head === head && priorReceipt.workspace_sha === workspace_sha;
   const screens = Object.fromEntries(
     pairs.map((p) => [
       p.screen_id,
@@ -164,10 +251,10 @@ export async function finish(input: FrontbuildFinishInput, signal?: AbortSignal)
     round_index,
     run_id,
     verified_at: new Date().toISOString(),
+    head, workspace_sha, fixture_paths,
+    artifact_dirs: [...new Set([...(sameWorkspace ? priorReceipt.artifact_dirs ?? [] : []), artifact])],
     screens: {
-      ...(priorReceipt?.run_id === run_id && priorReceipt?.round_index === round_index
-        ? priorReceipt.screens
-        : {}),
+      ...(sameWorkspace ? priorReceipt.screens : {}),
       ...screens,
     },
   } satisfies SpotReceipt);

@@ -284,9 +284,26 @@ export interface PruningPlan {
   retained_screens: string[];
 }
 export type SessionMode = 'new' | 'audit' | 'polish' | 'resume' | 'spot' | 'anchor';
+export interface PublishReceipt {
+  generation: number;
+  parent_generation: number;
+  change_id: string;
+  run_id: string | null;
+  final_round: number;
+  final_gate: { cmds: Command[]; passed_at: string } | null;
+  evidence: Record<string, string>;
+  artifacts: { path: string; sha256: string }[];
+}
+export interface ArchiveResult {
+  baseline_dir: string;
+  manifest: EvidenceManifest;
+  removed_rounds: string[];
+  receipt: PublishReceipt;
+}
 export interface SessionState {
   locale?: string;
   archived_round?: number;
+  parent_generation?: number;
   project_root: string;
   change_id: string;
   mode: SessionMode;
@@ -298,6 +315,7 @@ export interface SessionState {
   profile: ProjectProfile;
 }
 export interface RoundState {
+  generated_paths?: string[];
   run_id: string;
   round_index: number;
   manifest: EvidenceManifest;
@@ -406,6 +424,7 @@ export type FrontbuildFinishInput = ProjectInput &
     | {
         action: 'archive';
         final_round_dir?: string;
+        allow_superseded?: boolean;
         run_final_gate?: boolean;
         remaining_roadmap_md?: string;
         artifact_dir?: string;

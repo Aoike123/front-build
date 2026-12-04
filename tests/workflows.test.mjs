@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { session, changeDir, roundDir } from '../dist/workflows/session.js';
@@ -57,9 +58,9 @@ function verdict(id) {
     cap_triggered: false,
   };
 }
-async function auditP1(ctx) {
+async function auditP1(ctx, captureOptions = {}) {
   await anchor({ ...ctx.base, action: 'freeze', style_anchor_md: charter });
-  const first = await capture({ ...ctx.base, manifest_path: 'manifest.json', enabled_panels: ['P1'] });
+  const first = await capture({ ...ctx.base, manifest_path: 'manifest.json', enabled_panels: ['P1'], ...captureOptions });
   const scope = { ...ctx.base, run_id: first.run_id };
   judge({ ...scope, step: 'beat1' });
   const trace = judge({ ...scope, step: 'trace', p2_traced: [] });
@@ -86,6 +87,286 @@ test('default English round recommends a decision and links its audit appendix',
   assert.match(report, /\n- Approve and archive directly[^\n]+\s+- Reject this round/);
   assert.equal(result.audit_path, path.join(ctx.round(1), 'audit.md'));
   assert.equal(fs.readFileSync(result.audit_path, 'utf8'), fs.readFileSync(path.join(ctx.round(1), 'frontbuild-r1.audit.md'), 'utf8'));
+});
+
+test('archive binds mandatory gates to capture and rejects unfinished spec deltas', async (t) => {
+  const ctx = project(t, { panels: ['P1'], final_gate_cmds: [[process.execPath, '-e', 'process.exit(17)']] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  evidence(ctx, [shot('s', 's.png')]);
+  await auditP1(ctx);
+  const archive = { ...ctx.base, action: 'archive' };
+  await assert.rejects(finish(archive), /spec-delta.*placeholder/i);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Completed');
+  await assert.rejects(finish({ ...archive, run_final_gate: false }), /final gate/i);
+  fs.writeFileSync(ctx.p('source.ts'), 'changed');
+  await assert.rejects(finish(archive), /Workspace changed since capture; re-capture first/);
+  fs.unlinkSync(ctx.p('source.ts'));
+  await assert.rejects(finish(archive), /Command failed \(17\)/);
+  assert.equal(session({ ...ctx.base, action: 'status' }).session.archived_round, undefined);
+});
+
+test('shared artifact cleanup, generation conflict and replay preserve other changes', async (t) => {
+  const cmds = [[process.execPath, '-e', 'require("fs").appendFileSync(".frontbuild/gates","A")']];
+  const a = project(t, { panels: ['P1'], final_gate_cmds: cmds });
+  const artifact_dir = a.p('.frontbuild/shared');
+  fs.writeFileSync(a.p('s.png'), samples[0]);
+  evidence(a, [shot('s', 's.png')]);
+  function start(id) {
+    const base = { ...a.base, change_id: id };
+    const { session: state } = session({ ...base, action: 'start', panels: ['P1'] });
+    return { ...a, base, state };
+  }
+  async function review(ctx, round_index) {
+    fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), ctx.base.change_id);
+    return auditP1(ctx, { round_index, artifact_dir, enable_pruning: false });
+  }
+  const stale = start('stale');
+  const bReport = await review(stale, 1);
+  await review(a, 1);
+  const projectShots = path.join(artifact_dir, 'frontbuild-shots', sha256Hex(a.root).slice(0, 8));
+  const unowned = path.join(projectShots, 'example/r1/user.txt');
+  fs.writeFileSync(unowned, 'keep');
+  await finish({
+    ...a.base, action: 'spot_verify', screen_ids: ['s'], artifact_dir,
+    capture_cmd: [process.execPath, '-e',
+      'const fs=require("fs"),p=require("path"),d=process.env.FRONTBUILD_ROUND_DIR;for(const [src,dst] of [["s.png","s.png"],["manifest.json","evidence_manifest.json"]])fs.writeFileSync(p.join(d,dst),fs.readFileSync(src))', '--'],
+  });
+  const spotDir = path.join(path.dirname(unowned), 'spot-verify');
+  assert.ok(fs.existsSync(path.join(spotDir, 'spot_manifest.json')));
+  const last = await review(a, 2);
+  const shotDir = path.join(projectShots, 'example/r2');
+  assert.deepEqual(readJson(path.join(shotDir, 'artifact_manifest.json')), {
+    project_root: a.root, change_id: 'example', run_id: last.run_id, round: 2, files: [{ path: 's.png', sha256: sha256Hex(samples[0]) }],
+  });
+  const archive = { ...a.base, action: 'archive' };
+  const oldDir = a.p('.frontbuild/old');
+  const remove = fs.rmSync;
+  let first;
+  try {
+    fs.rmSync = (p, options) => {
+      if (p === oldDir && fs.existsSync(p)) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+      return remove(p, options);
+    };
+    first = await finish({ ...archive, remaining_roadmap_md: 'Later' });
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.equal(session({ ...a.base, action: 'status' }).session.archived_round, 2);
+  const pending = path.join(first.baseline_dir, 'cleanup_pending.json');
+  assert.ok(fs.existsSync(pending));
+  assert.deepEqual((await finish(archive)).receipt, first.receipt);
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(oldDir), false);
+  const receiptFile = path.join(first.baseline_dir, 'publish_receipt.json');
+  const firstReceipt = readJson(receiptFile);
+  assert.deepEqual(first.receipt, firstReceipt);
+  assert.deepEqual(firstReceipt.final_gate.cmds, cmds);
+  assert.ok(Number.isFinite(Date.parse(firstReceipt.final_gate.passed_at)));
+  assert.equal(firstReceipt.parent_generation, 0);
+  assert.equal(firstReceipt.generation, 1);
+  assert.deepEqual(firstReceipt.evidence, { s: sha256Hex(samples[0]) });
+  assert.deepEqual(firstReceipt.artifacts, [{ path: path.join(shotDir, 's.png'), sha256: sha256Hex(samples[0]) }]);
+  assert.ok(fs.existsSync(unowned));
+  assert.equal(fs.existsSync(spotDir), false);
+  assert.equal(fs.existsSync(path.join(path.dirname(unowned), 's.png')), false);
+  for (const file of [bReport.report_path, bReport.artifact_path]) {
+    const links = [...fs.readFileSync(file, 'utf8').matchAll(/!\[.*?\]\(<(.*?)>\)/g)];
+    assert.ok(links.length);
+    for (const [, link] of links) {
+      assert.equal(path.isAbsolute(link), false);
+      assert.equal(path.resolve(path.dirname(file), link), path.join(projectShots, 'stale/r1/s.png'));
+      assert.ok(fs.existsSync(path.resolve(path.dirname(file), link)));
+    }
+  }
+  await assert.rejects(finish({ ...stale.base, action: 'archive' }), /generation/i);
+  const b = start('next');
+  const legacySession = path.join(changeDir(b.state), 'session.json');
+  const legacyState = readJson(legacySession);
+  delete legacyState.parent_generation;
+  writeJsonAtomic(legacySession, legacyState);
+  fs.writeFileSync(b.p('s.png'), samples[1]);
+  await review(b, 1);
+  const second = await finish({ ...b.base, action: 'archive' });
+  assert.equal(second.receipt.parent_generation, 1);
+  assert.equal(readJson(legacySession).parent_generation, 1);
+  assert.equal(second.receipt.generation, 2);
+  assert.equal(fs.readFileSync(path.join(first.baseline_dir, 'remaining_roadmap.md'), 'utf8'), 'Later');
+  const replay = await finish(archive);
+  const publishedSha = (result) => sha256Hex(fs.readFileSync(path.join(result.baseline_dir, result.manifest.screens[0].path)));
+  assert.equal(publishedSha(second), sha256Hex(samples[1]));
+  assert.equal(publishedSha(replay), sha256Hex(samples[0]));
+  assert.deepEqual(replay.receipt, firstReceipt);
+  assert.deepEqual(readJson(receiptFile), second.receipt);
+  assert.equal(fs.readFileSync(a.p('.frontbuild/gates'), 'utf8'), 'A');
+  await assert.rejects(finish({ ...archive, final_round_dir: a.round(1) }), /already archived/i);
+});
+
+test('concurrent archive runs gates once and excludes a recapture of the archived round', async (t) => {
+  const gate = 'const fs=require("fs");fs.appendFileSync(".frontbuild/count","1");' +
+    'const id=setInterval(()=>{if(fs.existsSync(".frontbuild/continue"))clearInterval(id)},20);setTimeout(()=>clearInterval(id),4000).unref()';
+  const ctx = project(t, { panels: ['P1'], final_gate_cmds: [[process.execPath, '-e', gate]] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  evidence(ctx, [shot('s', 's.png')]);
+  await auditP1(ctx);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Done');
+  const archive = { ...ctx.base, action: 'archive' };
+  const stateFile = path.join(ctx.round(1), 'round_state.json');
+  const frozen = fs.readFileSync(stateFile);
+  const pending = Promise.all([finish(archive), finish(archive)]);
+  const deadline = Date.now() + 4000;
+  while (!fs.existsSync(ctx.p('.frontbuild/count')) && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(fs.existsSync(ctx.p('.frontbuild/count')));
+  const recapture = assert.rejects(capture({ ...ctx.base, manifest_path: 'manifest.json' }), /already archived/);
+  fs.writeFileSync(ctx.p('.frontbuild/continue'), '');
+  const [first, second] = await pending;
+  await recapture;
+  assert.deepEqual(fs.readFileSync(stateFile), frozen);
+  assert.deepEqual(first.receipt, second.receipt);
+  assert.equal(fs.readFileSync(ctx.p('.frontbuild/count'), 'utf8'), '1');
+});
+
+test('capture heals a failed session save after the publish commit', async (t) => {
+  const ctx = project(t, { panels: ['P1'] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  evidence(ctx, [shot('s', 's.png')]);
+  await auditP1(ctx);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Done');
+  const stateFile = path.join(changeDir(ctx.state), 'session.json');
+  const rename = fs.renameSync;
+  const failedSave = t.mock.method(fs, 'renameSync', (src, dest) => {
+    if (dest === stateFile) throw new Error('injected session save failure');
+    return rename(src, dest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const archive = { ...ctx.base, action: 'archive' };
+    const committed = await finish(archive);
+    assert.equal(committed.next_action, 'stop');
+    assert.deepEqual(committed.cleanup_pending, ['session_save_pending']);
+    assert.deepEqual((await finish(archive)).receipt, committed.receipt);
+    const status = session({ ...ctx.base, action: 'status' });
+    assert.equal(status.session.archived_round, 1);
+    assert.deepEqual(status.cleanup_pending, ['session_save_pending']);
+  } finally {
+    failedSave.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readJson(stateFile).archived_round, undefined);
+  const roundFile = path.join(ctx.round(1), 'round_state.json');
+  const before = fs.readFileSync(roundFile);
+  await assert.rejects(capture({ ...ctx.base, manifest_path: 'manifest.json' }), /already archived at round 1/i);
+  assert.equal(readJson(stateFile).archived_round, 1);
+  assert.deepEqual(fs.readFileSync(roundFile), before);
+});
+
+test('capture accepts a shared screenshot path and rejects duplicate content at distinct paths', async (t) => {
+  const ctx = project(t, { panels: ['P2'] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  fs.writeFileSync(ctx.p('other.png'), samples[0]);
+  evidence(ctx, [shot('a', 's.png'), shot('b', 'other.png')]);
+  const input = { ...ctx.base, manifest_path: 'manifest.json' };
+  await assert.rejects(capture(input), /duplicate_groups/);
+  evidence(ctx, [shot('a', 's.png'), shot('b', 's.png')]);
+  const result = await capture(input);
+  const state = readJson(path.join(ctx.round(1), 'round_state.json'));
+  t.after(() => fs.rmSync(state.neutral_dir, { recursive: true, force: true }));
+  assert.equal(result.run_id, state.run_id);
+  assert.deepEqual(state.screen_hashes, { a: sha256Hex(samples[0]), b: sha256Hex(samples[0]) });
+});
+
+test('archive binds the visual charter and specialist evidence across final gates', async (t) => {
+  const gate = 'const fs=require("fs");const target=fs.readFileSync(".frontbuild/target","utf8");fs.appendFileSync(target," ")';
+  const ctx = project(t, { panels: ['P1'], final_gate_cmds: [[process.execPath, '-e', gate]] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  fs.writeFileSync(ctx.p('probe.png'), samples[1]);
+  writeJsonAtomic(ctx.p('lifecycle.json'), { probes: [{ shot: 'probe.png' }] });
+  evidence(ctx, [shot('a', 's.png')], { lifecycle_report: 'lifecycle.json' });
+  await auditP1(ctx);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Done');
+  const archive = { ...ctx.base, action: 'archive' };
+  await anchor({ ...ctx.base, action: 'freeze', style_anchor_md: 'Warm editorial surfaces.\n' });
+  await assert.rejects(finish(archive), /Style anchor changed since capture/);
+  await anchor({ ...ctx.base, action: 'freeze', style_anchor_md: charter });
+  const report = path.join(ctx.round(1), 'lifecycle_report.json');
+  const png = path.join(ctx.round(1), readJson(report).probes[0].shot);
+  for (const file of [report, png]) {
+    fs.writeFileSync(ctx.p('.frontbuild/target'), file);
+    const before = fs.readFileSync(file);
+    await assert.rejects(finish(archive), /Final gate changed audited evidence/);
+    fs.writeFileSync(file, before);
+  }
+  assert.equal(fs.existsSync(ctx.p('.frontbuild/baseline/publish_receipt.json')), false);
+});
+
+test('projects sharing an artifact directory isolate identical change IDs and require the staged manifest', async (t) => {
+  const a = project(t, { panels: ['P1'] }), b = project(t, { panels: ['P1'] });
+  const artifact_dir = a.p('artifacts');
+  const reports = [];
+  for (const [ctx, bytes] of [[b, samples[1]], [a, samples[0]]]) {
+    fs.writeFileSync(ctx.p('s.png'), bytes);
+    evidence(ctx, [shot('s', 's.png')]);
+    fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Done');
+    reports.push((await auditP1(ctx, { artifact_dir })).artifact_path);
+  }
+  assert.notEqual(reports[0], reports[1]);
+  await auditP1(a, { round_index: 2, artifact_dir, enable_pruning: false });
+  const shots = (ctx, round) => path.join(artifact_dir, 'frontbuild-shots', sha256Hex(ctx.root).slice(0, 8), 'example', round);
+  const manifest = path.join(shots(a, 'r2'), 'artifact_manifest.json');
+  const original = readJson(manifest);
+  const state = readJson(path.join(a.round(2), 'round_state.json'));
+  assert.equal(state.run_id, original.run_id);
+  assert.equal(state.artifact_dir, artifact_dir);
+  assert.ok(state.generated_paths.includes(path.relative(a.root, manifest).split(path.sep).join('/')));
+  fs.unlinkSync(manifest);
+  const archive = { ...a.base, action: 'archive' };
+  await assert.rejects(finish(archive), /artifact_manifest/);
+  writeJsonAtomic(manifest, { ...original, run_id: 'previous-run' });
+  await assert.rejects(finish(archive), /run_id mismatch/);
+  writeJsonAtomic(manifest, { ...original, project_root: b.root });
+  await assert.rejects(finish(archive), /ownership mismatch/);
+  writeJsonAtomic(manifest, original);
+  fs.writeFileSync(path.join(artifact_dir, 'user.ts'), 'source');
+  await assert.rejects(finish(archive), /Workspace changed since capture/);
+  fs.unlinkSync(path.join(artifact_dir, 'user.ts'));
+  await finish(archive);
+  assert.equal(fs.existsSync(shots(a, 'r1')), false);
+  assert.deepEqual(fs.readFileSync(path.join(shots(b, 'r1'), 's.png')), samples[1]);
+  await finish({ ...b.base, action: 'archive' });
+});
+
+test('legacy imports advance the publish generation and invalidate earlier sessions', async (t) => {
+  const ctx = project(t);
+  fs.writeFileSync(ctx.p('charter.md'), charter);
+  fs.mkdirSync(ctx.p('legacy'));
+  fs.writeFileSync(ctx.p('legacy/s.png'), samples[0]);
+  for (let n = 1; n <= 2; n++) {
+    const result = session({ ...ctx.base, action: 'import_legacy', style_anchor_path: 'charter.md', shots_dir: 'legacy' });
+    assert.deepEqual(readJson(path.join(result.baseline_dir, 'publish_receipt.json')), {
+      generation: n, parent_generation: n - 1, change_id: 'legacy-import', run_id: null, final_round: 0,
+      final_gate: null, evidence: { s: sha256Hex(samples[0]) }, artifacts: [],
+    });
+  }
+  await assert.rejects(finish({ ...ctx.base, action: 'archive' }), /generation/i);
+});
+
+test('superseded round requires permission and a latest audit without P0 or blockers', async (t) => {
+  const ctx = project(t, { panels: ['P1'] });
+  fs.writeFileSync(ctx.p('s.png'), samples[0]);
+  evidence(ctx, [shot('s', 's.png')]);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Done');
+  await auditP1(ctx);
+  await auditP1(ctx, { round_index: 2, enable_pruning: false });
+  const archive = { ...ctx.base, action: 'archive', final_round_dir: ctx.round(1) };
+  const file = path.join(ctx.round(2), 'scorecard.json');
+  const card = readJson(file);
+  writeJsonAtomic(file, { ...card, product_p0: 1 });
+  await assert.rejects(finish(archive), /latest|superseded/i);
+  await assert.rejects(finish({ ...archive, allow_superseded: true }), /P0/);
+  writeJsonAtomic(file, { ...card, blocker_reasons: ['unresolved'] });
+  await assert.rejects(finish({ ...archive, allow_superseded: true }), /blockers/);
+  writeJsonAtomic(file, card);
+  assert.equal((await finish({ ...archive, allow_superseded: true })).receipt.final_round, 1);
 });
 
 test('resume adopts the requested locale once and backfills only unlabeled pending tasks', (t) => {
@@ -176,6 +457,7 @@ test('archive requires a finished hash-bound audit and protects untouched non-Gi
   evidence(ctx, [shot('s', 's.png')]);
   const archive = { ...ctx.base, action: 'archive' };
   fs.mkdirSync(ctx.round(1), { recursive: true });
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Reviewed');
   await assert.rejects(finish(archive), /scorecard/);
   await auditP1(ctx);
   const file = (name) => path.join(ctx.round(1), name + '.json');
@@ -370,6 +652,8 @@ test('end-to-end blind audit validates receipts, coverage, frozen trace, scoped 
     }),
     /Missing P3/,
   );
+  evidence(ctx, [s], { lifecycle_report: 'probe.json' });
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Reviewed');
   const archived = await finish({ ...base, action: 'archive', run_final_gate: true });
   assert.ok(fs.existsSync(path.join(archived.baseline_dir, 'spec.md')));
   assert.equal(fs.existsSync(ctx.round(1)), false);
@@ -435,28 +719,39 @@ test('spot verification rejects a new manifest pointing to stale pixels and pres
   const ctx = project(t),
     { p, base } = ctx;
   fs.writeFileSync(p('s.png'), samples[0]);
-  evidence(ctx, [{ ...shot('ready', 's.png'), sanity: { state_ready: false } }]);
-  await auditP1(ctx);
+  evidence(ctx, [{ ...shot('ready', 's.png'), source_paths: ['raw/source.ts'], sanity: { state_ready: false } }]);
+  await auditP1(ctx, { artifact_dir: 'reports' });
   await assert.rejects(finish({ ...base, action: 'archive' }), /Unresolved blocker/);
-  fs.copyFileSync(p('manifest.json'), p('after.json'));
+  fs.mkdirSync(p('raw'));
+  const rawManifest = readJson(p('manifest.json'));
+  rawManifest.screens[0].path = '../s.png';
+  writeJsonAtomic(p('raw/after.json'), rawManifest);
   fs.utimesSync(p('s.png'), new Date(0), new Date(0));
   const update =
-    'const fs=require("fs"),m=JSON.parse(fs.readFileSync("after.json"));m.run_id=require("crypto").randomUUID();fs.writeFileSync("after.json",JSON.stringify(m));';
+    'const fs=require("fs"),file="raw/after.json",m=JSON.parse(fs.readFileSync(file));m.run_id=require("crypto").randomUUID();fs.writeFileSync(file,JSON.stringify(m));';
   const args = {
     ...base,
     action: 'spot_verify',
     screen_ids: ['ready'],
     before_manifest: 'manifest.json',
-    after_manifest: 'after.json',
+    after_manifest: 'raw/after.json',
+    artifact_dir: 'reports',
   };
   const cmd = (code) => [process.execPath, '-e', code, '--'];
   await assert.rejects(finish({ ...args, capture_cmd: cmd(update) }), /refresh after PNG/);
-  const final = await finish({
+  const spot = {
     ...args,
     capture_cmd: cmd(
-      update + 'fs.writeFileSync("s.png",Buffer.from("' + samples[1].toString('base64') + '","base64"));',
+      update + 'fs.writeFileSync("s.png",Buffer.from("' + samples[1].toString('base64') + '","base64"));' +
+      'const dir=require("crypto").createHash("sha256").update(JSON.stringify([m.run_id])).digest("hex");' +
+      'fs.mkdirSync(dir);fs.copyFileSync("s.png",dir+"/extra.png");fs.writeFileSync(dir+"/capture.log","done");' +
+      'm.screens=[m.screens[0],{...m.screens[0],screen_id:"extra",path:"../"+dir+"/extra.png"}];' +
+      'fs.writeFileSync(file,JSON.stringify(m));fs.copyFileSync(file,dir+"/evidence_manifest.json");',
     ),
-  });
+  };
+  const firstSpot = [...spot.capture_cmd];
+  firstSpot[2] += 'fs.writeFileSync("raw/source.ts","edited during spot capture");';
+  const final = await finish({ ...spot, capture_cmd: firstSpot });
   assert.deepEqual(fs.readFileSync(final.pairs[0].before), samples[0]);
   assert.deepEqual(fs.readFileSync(final.pairs[0].after), samples[1]);
   assert.match(fs.readFileSync(final.report_path, 'utf8'), /Before/);
@@ -467,6 +762,28 @@ test('spot verification rejects a new manifest pointing to stale pixels and pres
   fs.writeFileSync(receipt.screens.ready.path, samples[0]);
   await assert.rejects(finish({ ...base, action: 'archive' }), /Invalid spot verification receipt/);
   fs.writeFileSync(receipt.screens.ready.path, samples[1]);
+  fs.writeFileSync(path.join(changeDir(ctx.state), 'spec-delta.md'), 'Reviewed');
+  await assert.rejects(finish({ ...base, action: 'archive' }), /Workspace changed since capture/);
+  fs.unlinkSync(p('raw/source.ts'));
+  await assert.rejects(finish({ ...base, action: 'archive' }), /workspace changed since spot.verif/i);
+  fs.writeFileSync(p('s.png'), samples[0]);
+  const artifactRound = p(path.join('reports/frontbuild-shots', sha256Hex(ctx.root).slice(0, 8), 'example/r1'));
+  const judgeManifest = path.join(artifactRound, 'artifact_manifest.json');
+  const savedManifest = fs.readFileSync(judgeManifest);
+  fs.unlinkSync(judgeManifest);
+  await finish(spot);
+  const rawDir = sha256Hex(JSON.stringify([readJson(p('raw/after.json')).run_id]));
+  const generated = readJson(path.join(ctx.round(1), 'round_state.json')).generated_paths;
+  assert.ok(generated.includes(rawDir + '/evidence_manifest.json'));
+  assert.ok(generated.includes(rawDir + '/extra.png'));
+  assert.ok(generated.includes(rawDir + '/capture.log'));
+  assert.ok(fs.existsSync(path.join(artifactRound, 'spot-verify/spot_manifest.json')));
+  assert.equal(fs.existsSync(judgeManifest), false);
+  await assert.rejects(finish({ ...base, action: 'archive' }), /Missing required artifact_manifest/);
+  fs.writeFileSync(judgeManifest, savedManifest);
+  fs.writeFileSync(p('s.png'), samples[0]);
+  await assert.rejects(finish({ ...base, action: 'archive' }), /workspace changed since spot.verif/i);
+  fs.writeFileSync(p('s.png'), samples[1]);
   const archived = await finish({ ...base, action: 'archive' });
   const published = readJson(path.join(archived.baseline_dir, 'evidence_manifest.json')).screens[0];
   assert.deepEqual(fs.readFileSync(path.join(archived.baseline_dir, published.path)), samples[1]);
@@ -645,12 +962,24 @@ test('specialist probe-only dimension runs end-to-end without style_anchor in a 
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontbuild-p3-only-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const base = { project_root: root, change_id: 'lifecycle-only' };
-  const started = session({ ...base, action: 'start', mode: 'polish', panels: ['lifecycle'], auto: true, locale: 'zh-CN' });
+  const spotCapture = [
+    'const fs=require("fs"),p=require("path"),d=process.env.FRONTBUILD_ROUND_DIR;',
+    'fs.writeFileSync(p.join(d,"modal.png"),fs.readFileSync("modal.png"));',
+    'const m=JSON.parse(fs.readFileSync("manifest.json"));delete m.lifecycle_report;',
+    'fs.writeFileSync(p.join(d,"evidence_manifest.json"),JSON.stringify(m));',
+  ].join('');
+  const started = session({
+    ...base, action: 'start', mode: 'polish', panels: ['lifecycle'], auto: true, locale: 'zh-CN',
+    fixture_lanes: { parallel: [], serial: [
+      { panels: ['P3'], supports_only: true, cmd: [process.execPath, '-e', spotCapture, '--', '{only_flag}'] },
+    ] },
+  });
   assert.equal(started.next_action, 'capture');
   assert.deepEqual(started.session.panels, ['P3']);
   const p = (n) => path.join(root, n);
   fs.writeFileSync(p('modal.png'), samples[0]);
-  writeJsonAtomic(p('p3.json'), { probes: [{ probe_id: 'dialog-esc' }] });
+  fs.writeFileSync(p('probe.png'), samples[1]);
+  writeJsonAtomic(p('p3.json'), { probes: [{ probe_id: 'dialog-esc', shot: 'probe.png' }] });
   writeJsonAtomic(p('manifest.json'), {
     schema_version: '2.0',
     generated_at: 'today',
@@ -658,7 +987,7 @@ test('specialist probe-only dimension runs end-to-end without style_anchor in a 
     screens: [{ ...shot('modal', 'modal.png'), mapped_lifecycle_probes: ['dialog-esc'] }],
     lifecycle_report: 'p3.json',
   });
-  const cap = await capture({ ...base, manifest_path: 'manifest.json' });
+  const cap = await capture({ ...base, manifest_path: 'manifest.json', fixture_lanes: { parallel: [], serial: [] } });
   const state = readJson(path.join(roundDir(started.session, 1), 'round_state.json'));
   t.after(() => fs.rmSync(state.neutral_dir, { recursive: true, force: true }));
   assert.equal(cap.tasks.length, 1);
@@ -681,6 +1010,12 @@ test('specialist probe-only dimension runs end-to-end without style_anchor in a 
   assert.match(report, /交互与无障碍/);
   assert.match(report, /需要你决定/);
   assert.doesNotMatch(report, /Top Benchmarks|Near-Pass|Profile/);
+  fs.writeFileSync(path.join(changeDir(started.session), 'spec-delta.md'), '已確認');
+  await finish({ ...base, action: 'spot_verify', screen_ids: ['modal'] });
   const archived = await finish({ ...base, action: 'archive' });
   assert.equal(archived.next_action, 'stop');
+  fs.unlinkSync(p('probe.png'));
+  const probe = readJson(path.join(archived.baseline_dir, 'lifecycle_report.json')).probes[0];
+  assert.match(probe.shot, /^shots\//);
+  assert.deepEqual(fs.readFileSync(path.join(archived.baseline_dir, probe.shot)), samples[1]);
 });

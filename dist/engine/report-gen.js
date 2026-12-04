@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertUnlinked, childPath, sha256Hex, writeBytesAtomic } from './fs-utils.js';
+import { assertUnlinked, childPath, readJson, sha256Hex, sourcePath, writeBytesAtomic, writeJsonAtomic } from './fs-utils.js';
 import { normalizeWeights } from './scoring.js';
 import { diffPngPair } from './pixel-diff.js';
 import { metricLabel, resolveCatalog, t } from './i18n.js';
@@ -16,10 +16,10 @@ export const RUBRICS = {
     P5: ['usability/critique-rubric.md'],
 };
 const portable = (p) => p.split(path.sep).join('/');
-export function copyImages(imagePaths, dest) {
+export function copyImages(imagePaths, dest, sourceRoot) {
     dest = assertUnlinked(dest);
     fs.mkdirSync(dest, { recursive: true });
-    const sources = [...new Set(imagePaths)].map((original) => [original, fs.realpathSync.native(original)]);
+    const sources = [...new Set(imagePaths)].map((original) => [original, sourcePath(original, sourceRoot)]);
     const used = new Map();
     for (const [, source] of sources)
         if (!path.relative(path.dirname(source), dest))
@@ -51,8 +51,33 @@ export function copyImages(imagePaths, dest) {
     }
     return Object.fromEntries(result);
 }
-export function stageImagesToArtifact(images, artifactDir, roundLabel) {
-    return copyImages(images, childPath(childPath(artifactDir, 'frontbuild-shots'), roundLabel));
+export function artifactChangeDir(base, projectRoot, changeId) {
+    const projectId = sha256Hex(fs.realpathSync.native(projectRoot)).slice(0, 8);
+    return childPath(childPath(base, projectId), changeId);
+}
+export function artifactRoundDir(artifactDir, projectRoot, changeId, round) {
+    return childPath(artifactChangeDir(childPath(artifactDir, 'frontbuild-shots'), projectRoot, changeId), 'r' + round);
+}
+export function artifactManifestFile(roundDir, kind) {
+    return kind === 'spot' ? childPath(childPath(roundDir, 'spot-verify'), 'spot_manifest.json')
+        : childPath(roundDir, 'artifact_manifest.json');
+}
+export function stageImagesToArtifact(images, artifactDir, owner, sourceRoot, kind = 'judge') {
+    const file = artifactManifestFile(artifactRoundDir(artifactDir, owner.project_root, owner.change_id, owner.round), kind);
+    const dest = path.dirname(file);
+    const prior = fs.existsSync(file) ? readJson(file) : undefined;
+    if (prior && (prior.project_root !== owner.project_root || prior.change_id !== owner.change_id || prior.round !== owner.round))
+        throw new Error('Artifact manifest ownership mismatch: ' + file);
+    const paths = copyImages(images, dest, sourceRoot);
+    const files = new Map(prior?.run_id === owner.run_id
+        ? prior.files.map((entry) => [entry.path, entry])
+        : []);
+    for (const p of Object.values(paths)) {
+        const name = path.basename(p);
+        files.set(name, { path: name, sha256: sha256Hex(fs.readFileSync(p)) });
+    }
+    writeJsonAtomic(file, { ...owner, files: [...files.values()] });
+    return paths;
 }
 export function collectRubricInventory(skillRoot, enabledPanels) {
     return Object.fromEntries([...enabledPanels].map((panel) => [
@@ -98,10 +123,12 @@ function carousel(catalog, cards, paths) {
     });
     return '```carousel\n' + slides.join('\n<!-- slide -->\n') + '\n```';
 }
-function imagePaths(images, artifactDir, label) {
-    return artifactDir
-        ? stageImagesToArtifact(images, artifactDir, label)
-        : Object.fromEntries(images.map((p) => [p, portable(fs.realpathSync.native(p))]));
+function imagePaths(images, artifactDir, owner, sourceRoot, kind = 'judge') {
+    if (!artifactDir)
+        return Object.fromEntries(images.map((p) => [p, portable(sourcePath(p, sourceRoot))]));
+    if (!owner)
+        throw new Error('Missing artifact owner');
+    return stageImagesToArtifact(images, artifactDir, owner, sourceRoot, kind);
 }
 export function nextRoundAction(card, mode, auto, round, max) {
     if (mode === 'audit')
@@ -239,7 +266,7 @@ export function generateAuditReport(card, contract, skillRoot, diff, pruning) {
     }
     return sections.join('\n\n') + '\n';
 }
-export function generateRoundReport(card, manifest, options, _skillRoot, artifactDir, diff = {}, _pruning, history = [], roundDir) {
+export function generateRoundReport(card, manifest, options, _skillRoot, artifactDir, diff = {}, _pruning, history = [], roundDir, stagedPaths) {
     const catalog = resolveCatalog(options.locale);
     const tr = t.bind(null, catalog);
     const n = options.round_index ?? (history?.length ?? 0) + 1;
@@ -254,16 +281,20 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
     };
     const rows = [...card.screens].sort((a, b) => b.composite - a.composite || a.screen_id.localeCompare(b.screen_id));
     const evidence = new Map(manifest.screens.map((s) => [s.screen_id, s.path]));
-    const paths = imagePaths([...evidence.values(), ...(manifest.filmstrips ?? []), ...(manifest.flow_shots ?? [])], artifactDir, 'r' + n);
+    const staged = stagedPaths ?? imagePaths([...evidence.values(), ...(manifest.filmstrips ?? []), ...(manifest.flow_shots ?? [])], artifactDir, options.project_root && options.change_id && options.run_id
+        ? { project_root: options.project_root, change_id: options.change_id, run_id: options.run_id, round: n } : undefined, roundDir);
+    const paths = Object.fromEntries(Object.entries(staged).map(([src, target]) => {
+        if (!roundDir)
+            return [src, target];
+        const relative = path.relative(roundDir, target);
+        // Windows cannot form a relative link across volumes. The round retains its own evidence copy.
+        return [src, portable(path.isAbsolute(relative) ? path.relative(roundDir, src) : relative)];
+    }));
     function shot(id, label = id) {
         const p = evidence.get(id);
         if (!p)
             throw new Error('Missing report evidence for ' + id);
         return [label, p];
-    }
-    if (artifactDir && roundDir && !path.relative(artifactDir, roundDir)) {
-        for (const p of Object.keys(paths))
-            paths[p] = portable(path.relative(artifactDir, paths[p]));
     }
     const blockers = card.blockers?.map((b) => tr(b.code, {
         panel: b.panel ? tr(b.panel) : '',
@@ -415,9 +446,15 @@ export function generateRoundReport(card, manifest, options, _skillRoot, artifac
     sections.push('[' + auditName + '](./' + auditName + ')');
     return sections.join('\n\n') + '\n';
 }
-export function generateSpotVerifyReport(pairs, artifactDir, locale) {
+export function generateSpotVerifyReport(pairs, artifactDir, locale, owner, reportDir, generatedFiles) {
     const catalog = resolveCatalog(locale);
-    const paths = imagePaths(pairs.flatMap((p) => [p.before, p.after]), artifactDir, 'spot-verify');
+    const images = pairs.flatMap((p) => [p.before, p.after]);
+    const paths = imagePaths(images, artifactDir, owner, undefined, 'spot');
+    if (owner && artifactDir && generatedFiles)
+        generatedFiles.push(...Object.values(paths), artifactManifestFile(artifactRoundDir(artifactDir, owner.project_root, owner.change_id, owner.round), 'spot'));
+    if (reportDir)
+        for (const p of images)
+            paths[p] = portable(path.relative(reportDir, paths[p]));
     const sections = ['# ' + t(catalog, 'spotTitle')];
     for (const p of pairs) {
         const diff = p.diff ?? diffPngPair(p.before, p.after);

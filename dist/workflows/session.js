@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveCatalog } from '../engine/i18n.js';
 import { childPath, canonicalPath, readJson, writeJsonAtomic, skillRoot, createRunId, } from '../engine/fs-utils.js';
-import { detectProjectTier, initProjectProfile, createChange, importLegacyBaseline, } from '../engine/spec-baseline.js';
+import { detectProjectTier, initProjectProfile, createChange, inspectBaseline, importLegacyBaseline, } from '../engine/spec-baseline.js';
 import { normalizeWeights } from '../engine/scoring.js';
 import { inlineSchema, validateSchema } from '../engine/schema-validator.js';
 import { RUBRICS } from '../engine/report-gen.js';
@@ -56,6 +56,19 @@ export function roundDir(state, index = state.round_index) {
 }
 export function saveSession(state) {
     writeJsonAtomic(childPath(changeDir(state), 'session.json'), state);
+}
+export function checkpointArchivedRound(state, round) {
+    if (state.archived_round === round)
+        return true;
+    state.archived_round = round;
+    try {
+        saveSession(state);
+        return true;
+    }
+    catch {
+        // The publish receipt remains authoritative while the session checkpoint is unwritable.
+        return false;
+    }
 }
 export function workRound(state, explicit) {
     if (explicit !== undefined)
@@ -114,6 +127,14 @@ export function session(input) {
     if (input.action === 'status' || (input.action === 'start' && input.mode === 'resume')) {
         const resume = input.action === 'start';
         const state = resume ? readStoredSession(input) : sessionState(input);
+        if (state.archived_round === undefined) {
+            const { archived } = inspectBaseline(home, state.change_id);
+            if (archived) {
+                state.locale ??= (resume ? input.locale : undefined) ?? 'en';
+                const saved = checkpointArchivedRound(state, archived.receipt.final_round);
+                return { session: state, next_action: 'stop', ...(saved ? {} : { cleanup_pending: ['session_save_pending'] }) };
+            }
+        }
         if (resume && state.locale === undefined) {
             state.locale = input.locale ?? 'en';
             saveSession(state);
@@ -160,8 +181,10 @@ export function session(input) {
         const localized = base + '.' + catalog + '.template.md';
         return fs.readFileSync(catalog !== 'en' && fs.existsSync(localized) ? localized : base + '.template.md', 'utf8');
     }
+    const parentGeneration = inspectBaseline(home).generation;
     createChange(root, id, template('proposal'), template('spec_delta'), template('tasks'));
     const state = {
+        parent_generation: parentGeneration,
         locale,
         project_root: root,
         change_id: id,

@@ -32,6 +32,15 @@ export function assertUnlinked(p: string): string {
   return absolute;
 }
 
+export function sourcePath(p: string, root?: string): string {
+  if (!root) return assertUnlinked(p);
+  const source = fs.realpathSync.native(p);
+  const rel = path.relative(assertUnlinked(root), source);
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))
+    throw new Error('Evidence path outside allowed source root: ' + p);
+  return source;
+}
+
 export function childPath(parent: string, name: string): string {
   if (
     !name ||

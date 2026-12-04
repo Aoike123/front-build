@@ -28,6 +28,15 @@ export function assertUnlinked(p) {
     }
     return absolute;
 }
+export function sourcePath(p, root) {
+    if (!root)
+        return assertUnlinked(p);
+    const source = fs.realpathSync.native(p);
+    const rel = path.relative(assertUnlinked(root), source);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))
+        throw new Error('Evidence path outside allowed source root: ' + p);
+    return source;
+}
 export function childPath(parent, name) {
     if (!name ||
         name === '.' ||
