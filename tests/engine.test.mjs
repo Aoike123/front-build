@@ -16,6 +16,10 @@ import {
 import { loadManifest, mergePrunedManifest, copyProbeReports } from '../dist/engine/manifest.js';
 import { inlineSchema, validateSchema } from '../dist/engine/schema-validator.js';
 import {
+  buildDesignSystem,
+  clearDesignIndexCache,
+  formatAsciiBox,
+  formatMarkdown,
   parseCsv,
   generateDesignSystem,
   searchStack,
@@ -857,6 +861,71 @@ test('npm argv and a quoted batch path run safely through Windows cmd', async (t
   fs.writeFileSync(batch, '@echo off\r\nnode -p "process.argv[1]" %1\r\n');
   assert.equal((await runCommand([batch, 'a & b'], root)).stdout.trim(), 'a & b');
   for (const arg of ['a\nb', 'a\rb', 'a\0b']) await assert.rejects(runCommand([batch, arg], root), /Invalid/);
+});
+
+test('design searches reuse CSV rows and BM25 indices until the cache is cleared', (t) => {
+  clearDesignIndexCache();
+  t.after(clearDesignIndexCache);
+  const reads = t.mock.method(fs, 'readFileSync').mock;
+  const fits = t.mock.method(BM25.prototype, 'fit').mock;
+  const csvReads = () => reads.calls.map(({ arguments: [file] }) => file).filter((f) => f.endsWith('.csv'));
+  const product = () => searchDomain('healthcare dashboard', 'product').results[0];
+  const first = product();
+  first['Product Type'] = 'changed by caller';
+  assert.equal(product()['Product Type'], 'Healthcare App');
+  assert.equal(csvReads().length, 1);
+  assert.equal(fits.callCount(), 1);
+
+  buildDesignSystem('healthcare dashboard');
+  const cold = csvReads();
+  assert.ok(cold.some((file) => path.basename(file) === 'ui-reasoning.csv'));
+  assert.equal(new Set(cold).size, cold.length);
+  const coldFits = fits.callCount();
+  buildDesignSystem('finance dashboard');
+  assert.deepEqual(csvReads(), cold);
+  assert.equal(fits.callCount(), coldFits);
+
+  clearDesignIndexCache();
+  buildDesignSystem('healthcare dashboard');
+  assert.deepEqual(csvReads(), [...cold, ...cold]);
+  assert.equal(fits.callCount(), 2 * coldFits);
+});
+
+test('changes to either CSV mtime or size invalidate rows and their search index', (t) => {
+  clearDesignIndexCache();
+  t.after(clearDesignIndexCache);
+  let mtimeMs = 1, product = 'Alpha';
+  const csv = () => 'Product Type\n' + product;
+  t.mock.method(fs, 'statSync', () => ({ mtimeMs, size: Buffer.byteLength(csv()) }));
+  t.mock.method(fs, 'readFileSync', csv);
+  const search = (query) => searchDomain(query, 'product').results.map((r) => r['Product Type']);
+  assert.deepEqual(search('alpha'), ['Alpha']);
+  mtimeMs++;
+  product = 'Bravo';
+  assert.deepEqual(search('bravo'), ['Bravo']);
+  product = 'Charlie';
+  assert.deepEqual(search('charlie'), ['Charlie']);
+  assert.deepEqual(search('bravo'), []);
+});
+
+test('design ranking, rendered formats and persisted documents match their original snapshots', (t) => {
+  const query = 'healthcare dashboard', project = 'Clinic', dir = temp(t);
+  const system = buildDesignSystem(query, project);
+  assert.deepEqual(searchDomain(query, 'product').results.map((r) => r['Product Type']),
+    ['Healthcare App', 'Analytics Dashboard', 'Financial Dashboard']);
+  const markdown = formatMarkdown(system), ascii = formatAsciiBox(system);
+  assert.equal(sha256Hex(markdown), '14bb3e9d42bd990aebf8cfebf152fd87a38b7c164de71011eb67c0d3d9c38581');
+  assert.equal(sha256Hex(ascii), '3d98580af09809ab1d315123b71799dc25633a93ef31281b1f65fe7db73155be');
+  assert.equal(generateDesignSystem(query, project), ascii);
+  t.mock.method(Date.prototype, 'toISOString', () => '2026-01-01T00:00:00.000Z');
+  assert.equal(generateDesignSystem(query, project, {
+    format: 'markdown', persist: true, outputDir: dir, page: 'dashboard',
+  }), markdown);
+  const root = path.join(dir, 'design-system/clinic');
+  assert.equal(sha256Hex(fs.readFileSync(path.join(root, 'MASTER.md'))),
+    'a8d4e7886783848bcb46930ff67bdd5da8210360abe999faf7d035581b2582db');
+  assert.equal(sha256Hex(fs.readFileSync(path.join(root, 'pages/dashboard.md'))),
+    'b0b46b20a00109cbc70a86b898234dc0b5b24d2107cfa77bb56f9283a823b4fc');
 });
 
 test('design CSV quoting, BM25 ties and empty hits, reasoning, persistence and blind scrubbing', (t) => {
